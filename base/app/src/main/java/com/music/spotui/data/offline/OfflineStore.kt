@@ -46,6 +46,7 @@ data class OfflineTrack(
     val extensionQuality: String? = null,
 ) {
     val isEpisode: Boolean get() = kind == KIND_PODCAST
+    val isPublicFile: Boolean get() = file.startsWith("content://")
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", trackId).put("title", title).put("artist", artist).put("album", album)
@@ -92,6 +93,7 @@ sealed interface OfflineStatus {
  */
 object OfflineStore {
     private lateinit var root: File
+    private lateinit var appContext: Context
     private val lock = Any()
 
     /** Downloaded songs by Spotify track id; every screen reads this. */
@@ -102,6 +104,7 @@ object OfflineStore {
     val notAnswering: SnapshotStateMap<String, String> = mutableStateMapOf()
 
     fun init(context: Context) {
+        appContext = context.applicationContext
         if (::root.isInitialized) return
         val plain = load(File(context.filesDir, "offline"))
         // Songs downloaded before encryption existed: encrypted once, in the background. One file at a
@@ -131,6 +134,7 @@ object OfflineStore {
 
     /** Reads the downloads folder again (main thread): another account's downloads were put in its place. */
     fun reopen(context: Context) {
+        appContext = context.applicationContext
         status.clear()
         load(File(context.filesDir, "offline"))
     }
@@ -154,9 +158,9 @@ object OfflineStore {
             readIndex(backupFile)
         }
         val list = read?.tracks.orEmpty()
-        val kept = list.filter { File(audioDir, it.file).isFile }
+        val kept = list.filter { trackExists(it) }
         kept.forEach { tracks[it.trackId] = it }
-        val names = kept.map { it.file }.toSet()
+        val names = kept.filterNot { it.isPublicFile }.map { it.file }.toSet()
         val covers = kept.map { it.cover }.toSet()
         if (read != null && read.complete && read.file == indexFile) {
             if (kept.size != list.size) writeIndex()
@@ -169,7 +173,15 @@ object OfflineStore {
             if (aside > 0) runCatching { app.myspoti.host.android.Logbook.log("offline: download index not read in full; $aside files the index does not list kept in ${recoveredDir.name}/") }
             if (read != null && read.complete) writeIndex()
         }
-        return kept.map { File(audioDir, it.file) }
+        return kept.filterNot { it.isPublicFile }.map { File(audioDir, it.file) }
+    }
+
+    private fun trackExists(t: OfflineTrack): Boolean {
+        if (!t.isPublicFile) return File(audioDir, t.file).isFile
+        if (!::appContext.isInitialized) return true
+        return runCatching {
+            appContext.contentResolver.openAssetFileDescriptor(Uri.parse(t.file), "r")?.use { true } ?: false
+        }.getOrDefault(false)
     }
 
     /**
@@ -218,10 +230,22 @@ object OfflineStore {
         }
     }
 
+    fun replaceWithPublicUri(trackId: String, uri: String) {
+        synchronized(lock) {
+            val t = tracks[trackId] ?: return
+            tracks[trackId] = t.copy(file = uri)
+            writeIndex()
+        }
+    }
+
     fun remove(trackId: String) {
         synchronized(lock) {
             val t = tracks.remove(trackId) ?: return
-            File(audioDir, t.file).delete()
+            if (t.isPublicFile) {
+                if (::appContext.isInitialized) runCatching { appContext.contentResolver.delete(Uri.parse(t.file), null, null) }
+            } else {
+                File(audioDir, t.file).delete()
+            }
             if (t.cover.isNotBlank()) File(coverDir, t.cover).delete()
             lyricsFile(trackId)?.delete()
             writeIndex()
@@ -234,6 +258,11 @@ object OfflineStore {
             val all = tracks.values.toList()
             tracks.clear()
             status.clear()
+            if (::appContext.isInitialized) {
+                all.filter { it.isPublicFile }.forEach {
+                    runCatching { appContext.contentResolver.delete(Uri.parse(it.file), null, null) }
+                }
+            }
             audioDir.listFiles()?.forEach { it.delete() }
             coverDir.listFiles()?.forEach { it.delete() }
             lyricsDir.listFiles()?.forEach { it.delete() }
@@ -248,7 +277,7 @@ object OfflineStore {
      */
     private fun deleted(gone: List<OfflineTrack>) {
         if (gone.isEmpty()) return
-        val songs = gone.associate { Uri.fromFile(audioFile(it)).toString() to toSong(it) }
+        val songs = gone.associate { audioUri(it).toString() to toSong(it) }
         android.os.Handler(android.os.Looper.getMainLooper()).post { com.music.spotui.di.LocalPlayer.downloadsDeleted(songs) }
     }
 
@@ -270,12 +299,13 @@ object OfflineStore {
     fun list(): List<OfflineTrack> = tracks.values.sortedByDescending { it.addedAt }
 
     fun audioFile(t: OfflineTrack) = File(audioDir, t.file)
+    fun audioUri(t: OfflineTrack): Uri = if (t.isPublicFile) Uri.parse(t.file) else Uri.fromFile(audioFile(t))
     fun coverFile(t: OfflineTrack): File? = t.cover.takeIf { it.isNotBlank() }?.let { File(coverDir, it) }?.takeIf { it.isFile }
 
     /** For the local player (player, mini player, notification…). */
     fun toLocalTrack(t: OfflineTrack) = LocalTrack(
         id = localIdOf(t.trackId),
-        uri = Uri.fromFile(audioFile(t)),
+        uri = audioUri(t),
         title = t.title,
         artist = t.artist,
         album = t.album,

@@ -76,8 +76,11 @@ fun SwipeToQueue(song: SongsModel, modifier: Modifier = Modifier, content: @Comp
                     detectHorizontalDragGestures(
                         onDragEnd = {
                             if (armed && song.spotifyTrackId.isNotBlank()) {
+                                com.music.spotui.di.SongPlayer.registerSong(song)
                                 com.music.spotui.di.SongPlayer.addToQueue(song.spotifyTrackId)
-                                android.widget.Toast.makeText(context, context.getString(R.string.snackbar_added_to_queue), android.widget.Toast.LENGTH_SHORT).show()
+                                if (!com.music.spotui.data.DataSaver.effectiveOffline || com.music.spotui.data.offline.SongFallbackCache.hasPlayable(song.spotifyTrackId)) {
+                                    android.widget.Toast.makeText(context, context.getString(R.string.snackbar_added_to_queue), android.widget.Toast.LENGTH_SHORT).show()
+                                }
                             }
                             armed = false
                             scope.launch { offset.animateTo(0f, spring()) }

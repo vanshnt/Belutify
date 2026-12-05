@@ -546,22 +546,33 @@ class ContextViewModel(
     }
 
     private fun playOnSpotify(p: ContextPageModel, song: SongsModel, sort: TrackOrder) {
-        state.updateQueue(p.tracks)
+        val orderedTracks = sort.apply(p.tracks)
+        SongPlayer.registerSongs(orderedTracks)
+        val offline = com.music.spotui.data.DataSaver.effectiveOffline
+        state.updateQueue(
+            if (offline) orderedTracks.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+            else p.tracks
+        )
         // B26: keep the list's own name — the player header falls back to it when Spotify's
         // context label comes back blank (it then showed the album's name).
         SongPlayer.registerContextName(p.uri, p.name)
         if (p.type == "liked" || p.type == "liked-artist") SongPlayer.registerLikedSongs(p.tracks.map { it.url })
         // Sorted by the user: Spotify plays the list in that order, not the playlist's. An
         // artist's liked songs are a part of Liked Songs: always given, so only they play.
-        val order = if (sort.isCustom && p.type != "liked-artist") null else sort.apply(p.tracks).filter { it.spotifyTrackId.isNotBlank() }.map { "spotify:track:${it.spotifyTrackId}" }
+        val order = if (sort.isCustom && p.type != "liked-artist") null else orderedTracks.filter { it.spotifyTrackId.isNotBlank() }.map { "spotify:track:${it.spotifyTrackId}" }
         // Myspoti's shuffle (an option): with shuffle on, every song of the list once, in an order of its own.
-        if (com.music.spotui.di.AppShuffle.play(p, song, order)) {
+        if (!offline && com.music.spotui.di.AppShuffle.play(p, song, order)) {
             state.updateSongState(song.coverUri, song.title, song.singer, true, song.id, 0, song.album)
             return
         }
-        if (order != null) state.updateQueue(sort.apply(p.tracks))
-        // The audio-source extensions were asked already (or the phone is offline): Spotify plays.
-        SongPlayer.playSong(song.url, contextUri = p.uri, order = order, askExtensions = false)
+        val playTracks = if (offline && state.shuffle.value) {
+            listOf(song) + orderedTracks.filter { it.spotifyTrackId != song.spotifyTrackId }.shuffled()
+        } else {
+            orderedTracks
+        }
+        if (order != null && !offline) state.updateQueue(orderedTracks)
+        // The audio-source extensions were asked already (or the phone is offline): Spotify or fallback plays.
+        SongPlayer.playSong(song.url, contextUri = p.uri, order = order, songs = playTracks, askExtensions = false)
         state.updateSongState(song.coverUri, song.title, song.singer, true, song.id, 0, song.album)
     }
 }
@@ -1361,20 +1372,23 @@ private fun TrackRow(
     // A greyed row is still tried (see the click): the tap is followed by a check, not a refusal.
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val appContext = androidx.compose.ui.platform.LocalContext.current
+    val offlineNow = com.music.spotui.data.DataSaver.effectiveOffline
+    val offlinePlayable = !offlineNow || com.music.spotui.data.offline.SongFallbackCache.hasPlayable(song.spotifyTrackId)
+    val rowPlayable = song.playable && !com.music.spotui.data.preferences.HiddenSongs.isHidden(song.spotifyTrackId) && offlinePlayable
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Start,
         modifier = Modifier
             .fillMaxWidth()
-            // A song marked "Not interested" is dimmed too (lists skip it; a tap still plays it).
-            .then(if (song.playable && !com.music.spotui.data.preferences.HiddenSongs.isHidden(song.spotifyTrackId)) Modifier else Modifier.alpha(0.4f))
+            // A song marked "Not interested" or uncached while offline is dimmed.
+            .then(if (rowPlayable) Modifier else Modifier.alpha(0.4f))
             .clickable {
                 onClick()
                 // Spotify's playability flag is per market and can be wrong (testers heard greyed
                 // "region" tracks play in the official app), so a greyed row is still tried. If the
                 // player has not moved to it a few seconds later, the reason is said — a tap that
                 // appears to do nothing is what makes the app look broken.
-                if (!song.playable) scope.launch {
+                if (!song.playable && !offlineNow) scope.launch {
                     kotlinx.coroutines.delay(UNAVAILABLE_CHECK_MS)
                     val playing = SongPlayer.nowPlaying.value.uri
                     if (song.spotifyTrackId.isNotBlank() && !playing.endsWith(song.spotifyTrackId)) {

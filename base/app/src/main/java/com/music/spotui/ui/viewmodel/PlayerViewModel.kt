@@ -33,13 +33,18 @@ class PlayerViewModel constructor(private val currentSongState: CurrentSongState
 
     fun updateQueue(songs: List<SongsModel>) = currentSongState.updateQueue(songs)
 
-    /** "Play next" / "Add to queue": Spotify's own queue. */
-    fun playNext(song: SongsModel) = SongPlayer.playNext(song.spotifyTrackId)
+    /** "Play next" / "Add to queue": Spotify's own queue (or offline fallback queue). */
+    fun playNext(song: SongsModel) {
+        SongPlayer.registerSong(song)
+        SongPlayer.playNext(song.spotifyTrackId)
+    }
 
     fun addToQueue(song: SongsModel): Boolean {
         if (song.spotifyTrackId.isBlank()) return false
+        SongPlayer.registerSong(song)
         SongPlayer.addToQueue(song.spotifyTrackId)
-        return true
+        return !com.music.spotui.data.DataSaver.effectiveOffline ||
+            com.music.spotui.data.offline.SongFallbackCache.hasPlayable(song.spotifyTrackId)
     }
 
 

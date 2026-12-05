@@ -102,13 +102,16 @@ fun ImmersiveSongRow(
     } else {
         song.singer.ifBlank { song.album }
     }
+    val offlinePlayable = !com.music.spotui.data.DataSaver.effectiveOffline ||
+        com.music.spotui.data.offline.SongFallbackCache.hasPlayable(song.spotifyTrackId)
+    val rowPlayable = song.playable && !com.music.spotui.data.preferences.HiddenSongs.isHidden(song.spotifyTrackId) && offlinePlayable
     RowScaffold(
         title = song.title,
         subtitle = subtitle,
         onClick = onClick,
         onLongClick = onMore,
-        // Dimmed too when marked "Not interested": lists skip it, a tap still plays it.
-        modifier = modifier.alpha(if (song.playable && !com.music.spotui.data.preferences.HiddenSongs.isHidden(song.spotifyTrackId)) 1f else 0.45f),
+        // Dimmed too when marked "Not interested" or uncached while offline.
+        modifier = modifier.alpha(if (rowPlayable) 1f else 0.4f),
         titleColor = titleColor,
         explicit = song.explicit,
         leading = {

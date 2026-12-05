@@ -929,6 +929,15 @@ private fun LyricsTranslationRow() {
 internal fun cacheSizeLabel(mb: Int): String =
     if (mb >= 1024) stringResource(R.string.settings_storage_gb, mb / 1024) else stringResource(R.string.settings_storage_mb, mb)
 
+internal fun fallbackCacheLabel(mb: Int): String = when (mb) {
+    0 -> "Off"
+    256 -> "256 MB (~220 songs · low)"
+    512 -> "512 MB (~450 songs · low)"
+    1024 -> "1 GB (~475 songs · ≤96 kbps)"
+    2048 -> "2 GB (~950 songs · ≤96 kbps)"
+    else -> if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+}
+
 /** Storage: the media cache's size (applied when the app starts again) and the caches' space, with a button that empties them. */
 @Composable
 private fun StorageRows() {
@@ -959,6 +968,32 @@ private fun StorageRows() {
             }
         }
     }
+    androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
+        Text("Song fallback cache", color = AppText, fontSize = 16.sp)
+        val fbOpen = storage.fallbackCacheMbOpen
+        Text(
+            if (fbOpen != null && fbOpen != storage.fallbackCacheMb) "Applies next time the app starts"
+            else "Caches songs in the background while streaming to avoid buffering and play offline",
+            color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+        )
+        androidx.compose.foundation.layout.FlowRow(
+            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(top = 10.dp),
+        ) {
+            for (mb in storage.FALLBACK_CACHE_CHOICES) {
+                val selected = storage.fallbackCacheMb == mb
+                Text(
+                    fallbackCacheLabel(mb),
+                    color = if (selected) Color.Black else AppText, fontSize = 13.sp,
+                    modifier = Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(50))
+                        .background(if (selected) com.music.spotui.ui.theme.AppAccent else tone(0xFF2A2A2A))
+                        .clickable { storage.chooseFallbackCacheMb(mb) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
+    }
     androidx.compose.foundation.layout.Column(
         Modifier.fillMaxWidth().clickable(enabled = !clearing) {
             clearing = true
@@ -976,6 +1011,16 @@ private fun StorageRows() {
             color = AppMuted, fontSize = 12.sp,
         )
     }
+    var saveToMusic by remember { mutableStateOf(com.music.spotui.data.preferences.isSaveDownloadsToMusic(ctx)) }
+    OptionRow(
+        label = stringResource(R.string.settings_save_downloads_to_music),
+        detail = stringResource(R.string.settings_save_downloads_to_music_detail),
+        checked = saveToMusic,
+        onChecked = {
+            saveToMusic = it
+            com.music.spotui.data.preferences.setSaveDownloadsToMusic(ctx, it)
+        },
+    )
 }
 
 /** "Remove all downloads", with the space they take; asks first, like the official app. */

@@ -25,12 +25,18 @@ object DataSaver {
     /** The current network costs data (mobile data, a hotspot). */
     var metered by mutableStateOf(false)
         private set
+    /** True when the device has a validated internet connection. */
+    var online by mutableStateOf(true)
+        private set
     private var context: Context? = null
     private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     @Volatile private var wasActive = false
 
     /** The saver is on and applies right now. */
     val active: Boolean get() = enabled && metered
+
+    /** True when the app cannot stream online (either offline or Data Saver on mobile data). */
+    val effectiveOffline: Boolean get() = active || !online
 
     /** A connection refused by the data saver. */
     class Blocked : java.io.IOException("Data saver: no mobile data")
@@ -61,12 +67,18 @@ object DataSaver {
         enabled = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
         val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
         metered = cm.isActiveNetworkMetered
+        online = hasInternet(cm)
         wasActive = active
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    online = hasInternet(cm)
+                }
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     val was = metered
                     metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     if (was && !metered) com.music.spotui.data.offline.OfflineCollections.onUnmetered(app)
                     // Wi-Fi and mobile data each have their own streaming level.
                     if (was != metered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
@@ -75,11 +87,19 @@ object DataSaver {
                 override fun onLost(network: Network) {
                     val was = metered
                     metered = cm.isActiveNetworkMetered
+                    online = hasInternet(cm)
                     if (was != metered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
                     changed()
                 }
             })
         }
+    }
+
+    private fun hasInternet(cm: ConnectivityManager): Boolean {
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     fun set(on: Boolean) {

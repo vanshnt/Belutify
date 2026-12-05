@@ -23,4 +23,12 @@
     <string name="account_page_detail">Plan, privacy and devices, on spotify.com</string>
     <string name="player_source_downloaded">Downloaded</string>
     <string name="extension_change_write">Now also allowed to send to Spotify: %1$s</string>
+    <string name="settings_storage_fallback_cache" tools:ignore="MissingTranslation">Song fallback cache</string>
+    <string name="settings_storage_fallback_cache_detail" tools:ignore="MissingTranslation">Caches songs in the background while streaming to avoid buffering and play offline</string>
+    <string name="offline_not_cached" tools:ignore="MissingTranslation">Offline — song not cached</string>
+    <string name="settings_save_downloads_to_music" tools:ignore="MissingTranslation">Save downloads to Music folder</string>
+    <string name="settings_save_downloads_to_music_detail" tools:ignore="MissingTranslation">Exports downloaded songs to Music/Belutify and removes the private copy</string>
+    <string name="context_menu_move_to_music" tools:ignore="MissingTranslation">Move to Music</string>
+    <string name="toast_moved_to_music" tools:ignore="MissingTranslation">Moved to Music/Belutify</string>
+    <string name="toast_move_to_music_failed" tools:ignore="MissingTranslation">Could not move to Music folder</string>
 </resources>

@@ -161,17 +161,33 @@ fun ImmersiveSongOptionsSheet(
             }
         }
         val offline = com.music.spotui.data.offline.OfflineStore.statusOf(downloadKey)
+        val downloadedTrack = com.music.spotui.data.offline.OfflineStore.tracks[downloadKey]
         when {
-            offline == com.music.spotui.data.offline.OfflineStatus.Done -> ImmersiveSheetRow(
-                null, stringResource(R.string.context_menu_undownload),
-                leading = { DownloadBadge(offline, size = 22.dp) },
-            ) {
-                val gone = if (episodeKey != null) {
-                    com.music.spotui.data.offline.PodcastDownloader.remove(downloadKey)
-                    true
-                } else com.music.spotui.data.offline.OfflineCollections.removeSong(downloadKey)
-                toast(if (gone) context.getString(R.string.toast_undownload) else com.music.spotui.data.offline.OfflineCollections.keptMessage(context, downloadKey))
-                onDismiss()
+            offline == com.music.spotui.data.offline.OfflineStatus.Done -> {
+                ImmersiveSheetRow(
+                    null, stringResource(R.string.context_menu_undownload),
+                    leading = { DownloadBadge(offline, size = 22.dp) },
+                ) {
+                    val gone = if (episodeKey != null) {
+                        com.music.spotui.data.offline.PodcastDownloader.remove(downloadKey)
+                        true
+                    } else com.music.spotui.data.offline.OfflineCollections.removeSong(downloadKey)
+                    toast(if (gone) context.getString(R.string.toast_undownload) else com.music.spotui.data.offline.OfflineCollections.keptMessage(context, downloadKey))
+                    onDismiss()
+                }
+                if (episodeKey == null && downloadedTrack != null && !downloadedTrack.isPublicFile) {
+                    ImmersiveSheetRow(
+                        Icons.Rounded.ArrowCircleDown, stringResource(R.string.context_menu_move_to_music),
+                    ) {
+                        onDismiss()
+                        app.myspoti.host.android.MyspotiRuntime.scope.launch {
+                            val ok = com.music.spotui.data.offline.MediaStoreExport.moveToMusic(context, downloadKey)
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                toast(context.getString(if (ok) R.string.toast_moved_to_music else R.string.toast_move_to_music_failed))
+                            }
+                        }
+                    }
+                }
             }
             offline == com.music.spotui.data.offline.OfflineStatus.Queued ||
                 offline is com.music.spotui.data.offline.OfflineStatus.Downloading -> ImmersiveSheetRow(

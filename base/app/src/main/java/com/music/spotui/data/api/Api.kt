@@ -953,8 +953,15 @@ class Api constructor(
      */
     suspend fun getPlaylistPage(playlistId: String, force: Boolean = false): Flow<Response<ContextPageModel>> = flow {
         emit(Response.Loading())
-        if (!ready()) { emit(Response.Error(notSignedIn())); return@flow }
         val uri = "spotify:playlist:$playlistId"
+        val saved = if (!force) withContext(Dispatchers.IO) {
+            ScreenCache.page(playlistId).read() ?: ScreenCache.offlinePage(playlistId).read()
+        } else null
+        if (saved != null) {
+            SongPlayer.registerContext(saved.tracks.map { it.url }, uri)
+            emit(Response.Success(saved))
+        }
+        if (!ready()) { if (saved == null) emit(Response.Error(notSignedIn())); return@flow }
         val fresh = if (force) null else PlaylistFresh.get(uri)
         // The first songs are asked for together with the playlist's details, not after them.
         val flowScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext())
@@ -964,7 +971,8 @@ class Api constructor(
         var firstPage = if (fresh == null) startFirstPage() else null
         val pl = runCatching { api.playlists.playlist(uri) }.getOrElse {
             firstPage?.cancel()
-            emit(Response.Error(context.getString(R.string.playlist_not_found))); return@flow
+            if (saved == null) emit(Response.Error(context.getString(R.string.playlist_not_found)))
+            return@flow
         }
         if (fresh != null && fresh.size != pl.trackCount) firstPage = startFirstPage()
         val saves = pl.followers?.takeIf { it > 0 }?.let {
@@ -1003,7 +1011,12 @@ class Api constructor(
             val meta = listOf(saves, durationAndCount).filter { it.isNotBlank() }.joinToString(" • ")
             // A playlist without a cover of its own shows the mosaic of its songs' albums, as in the official app.
             val cover = header.coverUri.ifBlank { com.music.spotui.ui.components.mosaicCoverFor(songs.take(200).map { it.coverUri }) }
-            return Response.Success(header.copy(coverUri = cover, metaLine = meta, tracks = songs.toList(), complete = done))
+            val model = header.copy(coverUri = cover, metaLine = meta, tracks = songs.toList(), complete = done)
+            if (done && !failed) {
+                ScreenCache.page(playlistId).write(model)
+                ScreenCache.prunePages(30)
+            }
+            return Response.Success(model)
         }
         if (firstPage == null) {
             songs += fresh!!
@@ -1034,7 +1047,7 @@ class Api constructor(
                 if (failed && songs.isNotEmpty()) emit(publish(done = true))
             }
         }
-        if (failed && songs.isEmpty()) emit(Response.Error(context.getString(R.string.couldnt_load, pl.name)))
+        if (failed && songs.isEmpty() && saved == null) emit(Response.Error(context.getString(R.string.couldnt_load, pl.name)))
     }
 
     // ── Library ──

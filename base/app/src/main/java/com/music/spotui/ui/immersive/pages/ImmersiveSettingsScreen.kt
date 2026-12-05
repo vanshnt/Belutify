@@ -729,6 +729,22 @@ private fun StoragePage(back: () -> Unit) {
                 row { ImmersiveChoiceRow(labels.getValue(mb), selected = storage.mediaCacheMb == mb, onClick = { storage.chooseMediaCacheMb(mb) }) }
             }
         }
+        immersiveGroup("fallback", headerRes = R.string.settings_storage_fallback_cache,
+            footerRes = if (storage.fallbackCacheMbOpen != null && storage.fallbackCacheMbOpen != storage.fallbackCacheMb) {
+                R.string.settings_storage_media_cache_restart
+            } else {
+                R.string.settings_storage_fallback_cache_detail
+            }) {
+            storage.FALLBACK_CACHE_CHOICES.forEach { mb ->
+                row {
+                    ImmersiveChoiceRow(
+                        com.music.spotui.ui.screens.fallbackCacheLabel(mb),
+                        selected = storage.fallbackCacheMb == mb,
+                        onClick = { storage.chooseFallbackCacheMb(mb) },
+                    )
+                }
+            }
+        }
         immersiveGroup("caches") {
             row {
                 ImmersiveGroupRow(
@@ -743,6 +759,18 @@ private fun StoragePage(back: () -> Unit) {
                             refresh++
                             android.widget.Toast.makeText(ctx, ctx.getString(R.string.settings_storage_cleared), android.widget.Toast.LENGTH_SHORT).show()
                         }
+                    },
+                )
+            }
+            row {
+                var saveToMusic by remember { mutableStateOf(com.music.spotui.data.preferences.isSaveDownloadsToMusic(ctx)) }
+                ImmersiveSwitchRow(
+                    stringResource(R.string.settings_save_downloads_to_music),
+                    detail = stringResource(R.string.settings_save_downloads_to_music_detail),
+                    checked = saveToMusic,
+                    onChecked = {
+                        saveToMusic = it
+                        com.music.spotui.data.preferences.setSaveDownloadsToMusic(ctx, it)
                     },
                 )
             }

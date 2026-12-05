@@ -63,7 +63,7 @@ private const val UNAVAILABLE_CHECK_MS = 4_000L
 internal class TrackTapper(private val scope: CoroutineScope, private val context: android.content.Context) {
     fun tap(song: SongsModel, play: () -> Unit) {
         play()
-        if (song.playable) return
+        if (song.playable || com.music.spotui.data.DataSaver.effectiveOffline) return
         scope.launch {
             delay(UNAVAILABLE_CHECK_MS)
             val playing = SongPlayer.nowPlaying.value.uri

@@ -12,6 +12,7 @@ private const val KEY_HI_RES = "hires_24bit"
 private const val KEY_ENABLED = "enabled"
 private const val KEY_SMALL = "small_aac"
 private const val KEY_ASK = "ask_each_time"
+private const val KEY_SAVE_TO_MUSIC = "save_to_music"
 
 /**
  * Hi-res downloads (24-bit when the source has it: bigger files, ~3× a CD-quality FLAC).
@@ -35,5 +36,10 @@ fun setSmallDownloads(context: Context, on: Boolean) = prefs(context).edit().put
 fun isAskDownloadQuality(context: Context): Boolean = ProfilePrefs.getBoolean(prefs(context), KEY_ASK, false)
 
 fun setAskDownloadQuality(context: Context, on: Boolean) = prefs(context).edit().putBoolean(ProfilePrefs.key(KEY_ASK), on).apply()
+
+/** Export downloaded music to public `Music/Belutify` and delete the private encrypted copy. */
+fun isSaveDownloadsToMusic(context: Context): Boolean = ProfilePrefs.getBoolean(prefs(context), KEY_SAVE_TO_MUSIC, false)
+
+fun setSaveDownloadsToMusic(context: Context, on: Boolean) = prefs(context).edit().putBoolean(ProfilePrefs.key(KEY_SAVE_TO_MUSIC), on).apply()
 
 private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)

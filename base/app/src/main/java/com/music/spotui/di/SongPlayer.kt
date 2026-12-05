@@ -220,6 +220,7 @@ object SongPlayer {
         val nextUp: List<QueueItem> = emptyList(),
     )
     private val _queue = mutableStateOf(EngineQueue())
+    private var onlineQueueBackup: EngineQueue? = null
     private var apiQueue: app.myspoti.api.Queue? = null
 
     /** What the now-playing screen needs beyond the track itself. */
@@ -245,6 +246,63 @@ object SongPlayer {
     /** Wires the API's flows into the UI's now-playing state. Call once, on the main thread. */
     fun attachEngine(state: CurrentSongState) {
         boundState = state
+        SongFallbackDeck.onStateChanged = {
+            if (SongFallbackDeck.active.value) {
+                playing = SongFallbackDeck.playing
+                bufferingState.value = false
+                boundState?.updatePlayingState(SongFallbackDeck.playing)
+                pushNotification(null, boundState?.likeState?.value ?: false)
+            }
+        }
+        SongFallbackDeck.onReconnectHandover = { id, posMs ->
+            handoverOfflineToSpotify(id, posMs)
+        }
+        SongFallbackDeck.onReconnectQueue = {
+            handoverOfflineQueueToSpotify()
+        }
+        SongFallbackDeck.onEnded = {
+            if (!com.music.spotui.data.DataSaver.effectiveOffline) {
+                val wasOfflineSession = SongFallbackDeck.startedOffline
+                val nextOfflineItem = if (wasOfflineSession) popNextCachedFromQueue() else null
+                val ctx = _nowPlaying.value.contextUri.ifBlank { null }
+                SongFallbackDeck.stop()
+                if (wasOfflineSession) {
+                    if (nextOfflineItem != null) {
+                        playSong(nextOfflineItem.url, contextUri = ctx, askExtensions = false)
+                    } else {
+                        playing = false
+                        boundState?.updatePlayingState(false)
+                        pushNotification(null, boundState?.likeState?.value ?: false)
+                    }
+                } else {
+                    next(by = "fallback end")
+                }
+            } else {
+                val nxt = SongFallbackDeck.nextOffline() ?: popNextCachedFromQueue()?.also {
+                    SongFallbackDeck.playOffline(it, null, 0L)
+                }
+                if (nxt != null) playOfflineSong(nxt) else SongFallbackDeck.pause()
+            }
+        }
+        scope.launch {
+            androidx.compose.runtime.snapshotFlow { com.music.spotui.data.DataSaver.effectiveOffline }
+                .distinctUntilChanged()
+                .collect { off ->
+                    if (off) {
+                        val cur = _queue.value
+                        if (onlineQueueBackup == null) onlineQueueBackup = cur
+                        _queue.value = filterQueueForOffline(cur)
+                    } else {
+                        onlineQueueBackup?.let { saved ->
+                            onlineQueueBackup = null
+                            if (!LocalPlayer.active.value && !SongFallbackDeck.active.value) {
+                                _queue.value = saved
+                            }
+                        }
+                        apiQueue?.let(::applyQueue)
+                    }
+                }
+        }
         app.myspoti.host.android.PhoneCall.listener = { busy -> main.post { phoneCall(busy) } }
         com.music.spotui.data.api.LyricsApi.extraSources =
             com.music.spotui.data.preferences.isLyricsExtraSources(Graph.app)
@@ -578,11 +636,23 @@ object SongPlayer {
         positionAt = SystemClock.elapsedRealtime()
         soundStalled = on
         // A song shown before the page plays it is waiting already (see [markPending]).
-        if (LocalPlayer.active.value || pendingTrackId != null) return
+        if (LocalPlayer.active.value || SongFallbackDeck.active.value || pendingTrackId != null) return
         val s = api.player.state.value ?: return
         bufferingState.value = waiting(s)
         pushNotification(null, boundState?.likeState?.value ?: false)
         com.music.spotui.video.MusicVideoController.onAudioBuffering(isBuffering, currentTrackId)
+        val item = s.item
+        if (item != null && item.uri.startsWith(SPOTIFY_TRACK_PREFIX)) {
+            SongFallbackDeck.onSpotifyState(
+                id = trackIdOf(item.uri),
+                title = item.name,
+                artist = item.artists.joinToString(", ") { it.name },
+                durMs = item.durationMs,
+                isPlaying = playing,
+                isBuffering = bufferingState.value,
+                canRescue = !routing && !adState.value && _activeDevice.value == null,
+            )
+        }
     }
 
     /** An ad break starts or ends: the notification, the widget and the screens follow (T4). */
@@ -674,6 +744,12 @@ object SongPlayer {
     private fun applyState(s: PlayerState?) {
         if (s == null) return
         stateSeen = true
+        if (SongFallbackDeck.active.value) {
+            if (SongFallbackDeck.startedOffline && !s.isPaused && !SongFallbackDeck.switchingBack) {
+                command { api.player.pause() }
+            }
+            return
+        }
         if (LocalPlayer.active.value && engineWhileLocal(s)) return
         // Spotify's server still shows the song played before the local-player session saved at exit.
         if (com.music.spotui.data.preferences.LastSession.engineStateIsStale(savedSource, savedAtMs, s.timestampMs, s.isPaused)) return
@@ -810,6 +886,17 @@ object SongPlayer {
         pushNotification(song, liked)
         saveLastTrack(song, uri, liked, s.contextUri.orEmpty(), s.contextName.orEmpty(), queue = spotifyQueueOf(id))
         trackListen(uri, song, com.music.spotui.data.local.ListenHistory.Source.SPOTIFY, playing)
+        if (item != null && uri.startsWith(SPOTIFY_TRACK_PREFIX)) {
+            SongFallbackDeck.onSpotifyState(
+                id = id,
+                title = song.title,
+                artist = song.singer,
+                durMs = durationMs,
+                isPlaying = playing,
+                isBuffering = isBuffering,
+                canRescue = !LocalPlayer.active.value && !routing && !adState.value && _activeDevice.value == null,
+            )
+        }
         // A song never asked about (the one restored at launch is not a change): its state is asked
         // once, not read as "not liked" until the next song. A failed ask is not repeated by every state.
         if (!trackChanged && library[uri] == null) refreshCurrentLiked(fromState = true)
@@ -915,19 +1002,26 @@ object SongPlayer {
 
     private fun applyQueue(q: app.myspoti.api.Queue?) {
         apiQueue = q
-        // While a downloaded or local file plays, the queue shown is the local player's.
-        if (q == null || LocalPlayer.active.value) return
+        // While a downloaded, local, or fallback file plays, the queue shown is that player's.
+        if (q == null || LocalPlayer.active.value || SongFallbackDeck.active.value) return
         // A move is under way: its steps are not shown, the order dropped stays (see [queueMove]).
         if (queueMovesInFlight.get() > 0) return
         if (SystemClock.elapsedRealtime() < staleUntil && order(q) in staleOrders) return
         fun items(list: List<app.myspoti.api.NowPlaying>) = list
             .filter { it.uri.startsWith("spotify:track:") || it.uri.startsWith("spotify:episode:") }
             .map { QueueItem(songOf(it), it.uri, it.uid.orEmpty(), "") }
-        _queue.value = EngineQueue(
+        val full = EngineQueue(
             current = q.current?.let(::songOf),
             queued = items(q.queued),
             nextUp = items(q.nextUp),
         )
+        if (com.music.spotui.data.DataSaver.effectiveOffline) {
+            onlineQueueBackup = full
+            _queue.value = filterQueueForOffline(full)
+        } else {
+            onlineQueueBackup = null
+            _queue.value = full
+        }
         saveSpotifyQueue()
     }
 
@@ -1205,14 +1299,38 @@ object SongPlayer {
         songs: List<SongsModel>? = null, askExtensions: Boolean = true, alone: Boolean = false,
     ) {
         userActed()
-        // Data saver on mobile data: Spotify can't stream, only downloads and Local Files play.
-        if (com.music.spotui.data.DataSaver.active) {
-            main.post {
-                android.widget.Toast.makeText(Graph.app, app.myspoti.engine.R.string.data_saver_blocked, android.widget.Toast.LENGTH_SHORT).show()
+        songs?.let(::registerSongs)
+        val routedId = if (song.startsWith("episode:")) null else spotifyTrackIdForPlayback(song)
+        // Offline or Data Saver on mobile data: play cached fallback / downloaded song if available.
+        if (com.music.spotui.data.DataSaver.effectiveOffline) {
+            val match = routedId?.let { id ->
+                if (com.music.spotui.data.offline.SongFallbackCache.hasPlayable(id)) {
+                    songs?.firstOrNull { it.spotifyTrackId == id } ?: resolveOfflineSong(id)
+                } else null
+            }
+            if (match != null) {
+                LocalPlayer.stop()
+                cancelBurst()
+                SongFallbackDeck.playOffline(match, songs, positionMs ?: 0L)
+                val cachedList = songs.orEmpty().filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+                val idx = cachedList.indexOfFirst { it.spotifyTrackId == match.spotifyTrackId }
+                val upcoming = if (idx >= 0) cachedList.drop(idx + 1) else cachedList.filter { it.spotifyTrackId != match.spotifyTrackId }
+                _queue.value = EngineQueue(
+                    current = match,
+                    nextUp = upcoming.mapIndexed { i, it ->
+                        QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "offline-$i-${it.spotifyTrackId}", "fallback")
+                    },
+                )
+                playOfflineSong(match, contextUri ?: contextRegistry[song].orEmpty())
+            } else {
+                val msg = if (com.music.spotui.data.DataSaver.active) app.myspoti.engine.R.string.data_saver_blocked
+                else app.myspoti.engine.R.string.offline_not_cached
+                main.post { android.widget.Toast.makeText(Graph.app, msg, android.widget.Toast.LENGTH_SHORT).show() }
             }
             return
         }
-        val routedId = if (song.startsWith("episode:")) null else spotifyTrackIdForPlayback(song)
+        SongFallbackDeck.stop()
+        SongFallbackDeck.resetTrackGuards()
         if (askExtensions && com.music.spotui.extensions.AudioRoute.asks(routedId, com.music.spotui.extensions.Extensions.hasAudioSource())) {
             val ctx = if (alone) "" else (contextUri ?: contextRegistry[song]).orEmpty()
             val shuffle = isShuffleOn()
@@ -1722,6 +1840,7 @@ object SongPlayer {
         if (by != BY_CALL) callPause.userActed()
         userActed()
         if (routing) return // the song asked for starts by itself
+        if (SongFallbackDeck.active.value) { Haptics.click(); SongFallbackDeck.resume(); return }
         if (LocalPlayer.active.value) { Haptics.click(); if (!playDueOnSpotify()) LocalPlayer.resume(); return }
         val wasLocal = restoredLocal
         if (resumeRestoredLocal()) { Haptics.click(); return }
@@ -1778,6 +1897,7 @@ object SongPlayer {
 
     /** [send] false: the engine has paused already (the sleep timer's fade). */
     private fun pauseSilently(send: Boolean = true) {
+        if (SongFallbackDeck.active.value) { SongFallbackDeck.pause(); return }
         if (LocalPlayer.active.value) { LocalPlayer.pause(); return }
         intendPaused()
         positionMs = getCurrentPosition(); positionAt = SystemClock.elapsedRealtime(); playing = false
@@ -1819,6 +1939,16 @@ object SongPlayer {
         app.myspoti.host.android.Logbook.log("next asked by $by")
         userActed()
         Haptics.click()
+        if (SongFallbackDeck.active.value) {
+            if (com.music.spotui.data.DataSaver.effectiveOffline) {
+                val nxt = SongFallbackDeck.nextOffline() ?: popNextCachedFromQueue()?.also {
+                    SongFallbackDeck.playOffline(it, null, 0L)
+                }
+                if (nxt != null) playOfflineSong(nxt)
+                return
+            }
+            SongFallbackDeck.stop()
+        }
         if (LocalPlayer.active.value) { LocalPlayer.next(); return }
         cancelRepeatOnce("next")
         com.music.spotui.extensions.Extensions.skipAsked("forward")
@@ -2023,6 +2153,14 @@ object SongPlayer {
         app.myspoti.host.android.Logbook.log("previous asked by $by")
         userActed()
         Haptics.click()
+        if (SongFallbackDeck.active.value) {
+            if (SongFallbackDeck.position() > 3_000L) { SongFallbackDeck.seekTo(0L); return }
+            if (com.music.spotui.data.DataSaver.effectiveOffline) {
+                SongFallbackDeck.prevOffline()?.let { playOfflineSong(it) } ?: SongFallbackDeck.seekTo(0L)
+                return
+            }
+            SongFallbackDeck.stop()
+        }
         if (LocalPlayer.active.value) { LocalPlayer.previous(); return }
         cancelRepeatOnce("previous")
         if (getCurrentPosition() <= 3_000) com.music.spotui.extensions.Extensions.skipAsked("backward")
@@ -2356,6 +2494,7 @@ object SongPlayer {
     private fun seekHeld(uri: String) = uri == seekUri && SystemClock.elapsedRealtime() < seekUntil
 
     fun seekTo(ms: Long) {
+        if (SongFallbackDeck.active.value) { SongFallbackDeck.seekTo(ms); return }
         if (LocalPlayer.active.value) { LocalPlayer.seekTo(ms); return }
         cancelBurst()
         val now = SystemClock.elapsedRealtime()
@@ -2898,10 +3037,56 @@ object SongPlayer {
     private suspend fun awaitQueue(done: (app.myspoti.api.Queue) -> Boolean): app.myspoti.api.Queue? =
         kotlinx.coroutines.withTimeoutOrNull(QUEUE_ECHO_MS) { api.player.queue.first { it != null && done(it) } }
 
+    private val trackRegistry = ConcurrentHashMap<String, SongsModel>()
+
+    fun registerSong(song: SongsModel) {
+        if (song.spotifyTrackId.isNotBlank()) trackRegistry[song.spotifyTrackId] = song
+    }
+
+    fun registerSongs(songs: List<SongsModel>) {
+        songs.forEach(::registerSong)
+    }
+
+    private fun resolveOfflineSong(trackId: String): SongsModel {
+        trackRegistry[trackId]?.let { return it }
+        val q = _queue.value
+        (listOfNotNull(q.current) + q.queued.map { it.song } + q.nextUp.map { it.song })
+            .firstOrNull { it.spotifyTrackId == trackId }?.let { return it }
+        boundState?.queue?.value?.firstOrNull { it.spotifyTrackId == trackId }?.let { return it }
+        val uri = SPOTIFY_TRACK_PREFIX + trackId
+        return SongsModel(
+            id = songIdFor(trackId, uri),
+            title = trackId,
+            album = "",
+            singer = "",
+            coverUri = "",
+            url = uri,
+            spotifyTrackId = trackId,
+            durationMs = 0,
+        )
+    }
+
+    private fun offlineQueue(trackId: String, next: Boolean) {
+        if (!com.music.spotui.data.offline.SongFallbackCache.hasPlayable(trackId)) {
+            val msg = if (com.music.spotui.data.DataSaver.active) app.myspoti.engine.R.string.data_saver_blocked
+            else app.myspoti.engine.R.string.offline_not_cached
+            main.post { android.widget.Toast.makeText(Graph.app, msg, android.widget.Toast.LENGTH_SHORT).show() }
+            return
+        }
+        val song = resolveOfflineSong(trackId)
+        val item = QueueItem(song, SPOTIFY_TRACK_PREFIX + trackId, "offline-${System.nanoTime()}", "fallback")
+        val q = _queue.value
+        _queue.value = if (next) q.copy(queued = listOf(item) + q.queued) else q.copy(queued = q.queued + item)
+    }
+
     /** "Play next": first in the queue, right after the current track. */
     fun playNext(trackId: String) {
         if (trackId.isBlank()) return
         Haptics.confirm()
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            offlineQueue(trackId, next = true)
+            return
+        }
         if (LocalPlayer.active.value) { localQueue(trackId, next = true); return }
         command { api.player.playNext(listOf(SPOTIFY_TRACK_PREFIX + trackId)) }
     }
@@ -2909,6 +3094,10 @@ object SongPlayer {
     fun addToQueue(trackId: String) {
         if (trackId.isBlank()) return
         Haptics.confirm()
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            offlineQueue(trackId, next = false)
+            return
+        }
         if (LocalPlayer.active.value) { localQueue(trackId, next = false); return }
         command { api.player.addToQueue(listOf(SPOTIFY_TRACK_PREFIX + trackId)) }
     }
@@ -2939,6 +3128,26 @@ object SongPlayer {
      */
     fun queueSongs(songs: List<SongsModel>, next: Boolean, done: (Int) -> Unit) {
         Haptics.confirm()
+        registerSongs(songs)
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            val cached = songs.filter {
+                it.spotifyTrackId.isNotBlank() && com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId)
+            }
+            if (cached.isNotEmpty()) {
+                val base = System.nanoTime()
+                val items = cached.mapIndexed { i, s ->
+                    QueueItem(s, SPOTIFY_TRACK_PREFIX + s.spotifyTrackId, "offline-$base-$i", "fallback")
+                }
+                val q = _queue.value
+                _queue.value = if (next) q.copy(queued = items + q.queued) else q.copy(queued = q.queued + items)
+            } else {
+                val msg = if (com.music.spotui.data.DataSaver.active) app.myspoti.engine.R.string.data_saver_blocked
+                else app.myspoti.engine.R.string.offline_not_cached
+                main.post { android.widget.Toast.makeText(Graph.app, msg, android.widget.Toast.LENGTH_SHORT).show() }
+            }
+            main.post { done(cached.size) }
+            return
+        }
         scope.launch {
             val local = LocalPlayer.active.value
             val rows = songs.filter { it.playable && !it.isUnmatchedLocal }
@@ -2979,6 +3188,25 @@ object SongPlayer {
     fun skipTo(item: QueueItem) {
         // Its index found now: a row shown in a just-dragged order carries the index it had before (see localIndex).
         if (item.provider == LOCAL) { localIndex(item)?.let(LocalPlayer::skipTo); return }
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            val trackId = item.song.spotifyTrackId
+            if (!com.music.spotui.data.offline.SongFallbackCache.hasPlayable(trackId)) return
+            val q = _queue.value
+            val qIdx = q.queued.indexOfFirst { it === item || (it.uid == item.uid && it.uri == item.uri) }
+            if (qIdx >= 0) {
+                _queue.value = q.copy(current = item.song, queued = q.queued.drop(qIdx + 1))
+            } else {
+                val nIdx = q.nextUp.indexOfFirst { it === item || (it.uid == item.uid && it.uri == item.uri) }
+                if (nIdx >= 0) {
+                    _queue.value = q.copy(current = item.song, queued = emptyList(), nextUp = q.nextUp.drop(nIdx + 1))
+                } else {
+                    _queue.value = q.copy(current = item.song)
+                }
+            }
+            SongFallbackDeck.playOffline(item.song, null, 0L)
+            playOfflineSong(item.song)
+            return
+        }
         cancelBurst()
         playedByHand = item.uri
         val id = trackIdOf(item.uri)
@@ -3110,6 +3338,7 @@ object SongPlayer {
         // drag removed whichever song had taken that place.
         if (item.provider == LOCAL) { localIndex(item)?.let(LocalPlayer::remove); return }
         _queue.value = _queue.value.let { q -> q.copy(queued = q.queued - item, nextUp = q.nextUp - item) }
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) return
         queueCommand {
             val a = liveItem(item) ?: return@queueCommand
             api.player.removeFromQueue(listOf(a))
@@ -3117,10 +3346,19 @@ object SongPlayer {
         }
     }
 
-    fun isPlaying(): Boolean = if (LocalPlayer.active.value && !routing) LocalPlayer.isPlaying() else playing
-    fun getDuration(): Long = if (LocalPlayer.active.value && !routing) LocalPlayer.duration() else durationMs
+    fun isPlaying(): Boolean = when {
+        SongFallbackDeck.active.value -> SongFallbackDeck.playing
+        LocalPlayer.active.value && !routing -> LocalPlayer.isPlaying()
+        else -> playing
+    }
+    fun getDuration(): Long = when {
+        SongFallbackDeck.active.value -> SongFallbackDeck.duration()
+        LocalPlayer.active.value && !routing -> LocalPlayer.duration()
+        else -> durationMs
+    }
 
     fun getCurrentPosition(): Long {
+        if (SongFallbackDeck.active.value) return SongFallbackDeck.position()
         if (LocalPlayer.active.value && !routing) return LocalPlayer.position()
         val base = positionMs
         if (!playing || isBuffering) return base
@@ -3133,8 +3371,82 @@ object SongPlayer {
      * loading (its start, a seek into what is not loaded yet, a stream that does not keep up)
      * stands still too, for seconds with an extension's stream; the lyrics hold meanwhile.
      */
-    fun positionMoving(): Boolean =
-        if (LocalPlayer.active.value && !routing) LocalPlayer.isPlaying() else playing && !isBuffering
+    fun positionMoving(): Boolean = when {
+        SongFallbackDeck.active.value -> SongFallbackDeck.playing
+        LocalPlayer.active.value && !routing -> LocalPlayer.isPlaying()
+        else -> playing && !isBuffering
+    }
+
+    private fun filterQueueForOffline(q: EngineQueue): EngineQueue {
+        fun keep(item: QueueItem) = item.provider == LOCAL ||
+            com.music.spotui.data.offline.SongFallbackCache.hasPlayable(item.song.spotifyTrackId)
+        return q.copy(
+            queued = q.queued.filter(::keep),
+            nextUp = q.nextUp.filter(::keep),
+        )
+    }
+
+    private fun popNextCachedFromQueue(): SongsModel? {
+        val q = _queue.value
+        val nextItem = (q.queued + q.nextUp).firstOrNull {
+            com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.song.spotifyTrackId)
+        } ?: return null
+        _queue.value = q.copy(
+            current = nextItem.song,
+            queued = q.queued.filterNot { it === nextItem },
+            nextUp = q.nextUp.filterNot { it === nextItem },
+        )
+        return nextItem.song
+    }
+
+    private suspend fun handoverOfflineToSpotify(id: String, posMs: Long) {
+        val trackUri = SPOTIFY_TRACK_PREFIX + id
+        val ctx = _nowPlaying.value.contextUri.takeIf { it.isNotBlank() }
+        val nextUpUris = _queue.value.nextUp.map { it.uri }
+        if (ctx != null) {
+            val order = (listOf(trackUri) + nextUpUris).distinct()
+            api.player.play(ctx, trackUri = trackUri, positionMs = posMs, order = order)
+        } else {
+            api.player.play(trackUri)
+        }
+    }
+
+    private suspend fun handoverOfflineQueueToSpotify() {
+        val queuedUris = _queue.value.queued.map { it.uri }
+        if (queuedUris.isNotEmpty()) {
+            queuedUris.chunked(QUEUE_BATCH).asReversed().forEach { batch ->
+                api.player.playNext(batch)
+            }
+        }
+    }
+
+    private fun playOfflineSong(song: SongsModel, contextUri: String = _nowPlaying.value.contextUri) {
+        val uri = SPOTIFY_TRACK_PREFIX + song.spotifyTrackId
+        currentTrackId = song.spotifyTrackId
+        durationMs = song.durationMs.toLong().coerceAtLeast(0L)
+        playing = true
+        bufferingState.value = false
+        _nowPlaying.value = NowPlaying(
+            contextUri = contextUri,
+            contextName = _nowPlaying.value.contextName,
+            provider = "fallback",
+            uri = uri,
+            explicit = song.explicit,
+        )
+        val state = boundState ?: return
+        val liked = likedFor(uri, library[uri] ?: false)
+        state.likeState.value = liked
+        state.updateSongState(
+            coverUri = song.coverUri,
+            title = song.title,
+            singer = song.singer,
+            playingState = true,
+            songId = song.id,
+            songIndex = state.queue.value.indexOfFirst { it.id == song.id }.coerceAtLeast(0),
+            album = song.album,
+        )
+        pushNotification(song, liked)
+    }
 
     /**
      * A tap on a synced lyric line, for the diagnostic: where it jumps, which player plays (and

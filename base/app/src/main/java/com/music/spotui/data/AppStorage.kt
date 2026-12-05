@@ -19,12 +19,20 @@ object AppStorage {
     private const val PREFS = "myspoti_prefs"
     private const val KEY_MEDIA_MB = "media_cache_mb"
     private const val MEDIA_DEFAULT_MB = 256
+    private const val KEY_FALLBACK_MB = "song_fallback_cache_mb"
+    private const val FALLBACK_DEFAULT_MB = 256
 
     /**
      * The sizes offered for the media cache, in MB. 256 MB unless chosen: it holds the songs the
      * extensions stream (the next one read whole ahead), and a lossless song is 30 to 40 MB.
      */
     val MEDIA_CACHE_CHOICES = listOf(64, 256, 512, 1024)
+
+    /**
+     * Dedicated fallback song cache sizes in MB (0 = off, up to 2 GB).
+     * 256/512 MB target lowest bitrate (~48-64 kbps) for efficiency; 1/2 GB allow up to 96 kbps.
+     */
+    val FALLBACK_CACHE_CHOICES = listOf(0, 256, 512, 1024, 2048)
 
     /** The media cache's size as chosen, in MB (Compose state). */
     var mediaCacheMb by mutableStateOf(
@@ -43,20 +51,39 @@ object AppStorage {
     /** The media cache's limit in bytes, read once when the cache is opened. */
     fun mediaCacheLimit(): Long = mediaCacheMb.also { mediaCacheMbOpen = it } * 1024L * 1024
 
+    var fallbackCacheMb by mutableStateOf(
+        Graph.app.getSharedPreferences(PREFS, 0).getInt(KEY_FALLBACK_MB, FALLBACK_DEFAULT_MB).takeIf { it in FALLBACK_CACHE_CHOICES } ?: FALLBACK_DEFAULT_MB)
+        private set
+
+    var fallbackCacheMbOpen by mutableStateOf<Int?>(null)
+        private set
+
+    fun chooseFallbackCacheMb(mb: Int) {
+        fallbackCacheMb = mb
+        Graph.app.getSharedPreferences(PREFS, 0).edit().putInt(KEY_FALLBACK_MB, mb).apply()
+    }
+
+    /** Dedicated song fallback cache limit in bytes, read once when opened. */
+    fun fallbackCacheLimit(): Long = fallbackCacheMb.also { fallbackCacheMbOpen = it }.coerceAtLeast(1) * 1024L * 1024
+
+    /** Max target bitrate in kbps for fallback caching: 0 = lowest available (256/512 MB), 96 = up to 96 kbps (1/2 GB). */
+    fun fallbackMaxBitrateKbps(): Int = if (fallbackCacheMb >= 1024) 96 else 0
+
     /** What each part takes, in bytes. */
-    class Usage(val media: Long, val automix: Long, val images: Long) {
-        val caches get() = media + automix + images
+    class Usage(val media: Long, val fallback: Long, val automix: Long, val images: Long) {
+        val caches get() = media + fallback + automix + images
     }
 
     suspend fun usage(context: Context): Usage = withContext(Dispatchers.IO) {
         Usage(
             media = size(File(context.cacheDir, "media")),
+            fallback = size(File(context.cacheDir, "song_fallback")),
             automix = runCatching { com.music.spotui.automix.AutoMix.cacheBytes() }.getOrDefault(0L),
             images = size(File(context.cacheDir, com.bumptech.glide.load.engine.cache.DiskCache.Factory.DEFAULT_DISK_CACHE_DIR)),
         )
     }
 
-    /** Empties the three caches; downloads are kept. The covers in memory are dropped too, on the main thread. */
+    /** Empties all caches; downloads are kept. The covers in memory are dropped too, on the main thread. */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     suspend fun clearCaches(context: Context) {
         withContext(Dispatchers.IO) {
@@ -65,6 +92,7 @@ object AppStorage {
                 val media = com.music.spotui.di.SongPlayer.mediaCache(context.applicationContext)
                 media.keys.toList().forEach { runCatching { media.removeResource(it) } }
             }
+            runCatching { com.music.spotui.data.offline.SongFallbackCache.clear(context.applicationContext) }
             runCatching { com.music.spotui.automix.AutoMix.clearCache() }
             runCatching { com.bumptech.glide.Glide.get(context).clearDiskCache() }
         }

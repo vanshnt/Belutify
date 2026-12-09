@@ -263,7 +263,7 @@ object AppShuffle {
         if (was != null && SongPlayer.nowPlaying.value.contextUri == was) SongPlayer.setPageShuffle(true)
     }
 
-    private fun clear() = synchronized(this) { clearLocked() }
+    internal fun clear() = synchronized(this) { clearLocked() }
 
     private fun clearLocked() {
         gen.incrementAndGet()

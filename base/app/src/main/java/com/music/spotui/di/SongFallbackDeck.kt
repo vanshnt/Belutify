@@ -32,19 +32,22 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Per-track fallback audio deck inside [SongPlayer].
  *
- * - Schedules background caching of the currently streaming Spotify track after 5 s of playback.
- * - If Spotify stalls (`isBuffering` >= 2.5 s) and the track is cached in [SongFallbackCache],
+ * - Schedules background caching of the currently streaming Spotify track after 15 s of playback.
+ * - If Spotify stalls (`isBuffering` >= 5 s) and the track is cached in [SongFallbackCache],
  *   swaps audio smoothly to [exo] while keeping Spotify's queue & UI intact.
- * - When internet returns and stabilizes for 5 s, silently seeks & buffers Spotify in the
- *   background and smoothly swaps audio back (at most once per track).
+ * - When internet returns and stabilizes, silently seeks & buffers Spotify in the
+ *   background and smoothly swaps audio back (with retry/re-rescue if network drops again).
  * - Also plays cached tracks directly when the user taps them in a normal playlist while offline.
  */
 @OptIn(UnstableApi::class)
 internal object SongFallbackDeck {
     private const val TAG = "SongFallbackDeck"
-    private const val CACHE_DELAY_MS = 5_000L
-    private const val STALL_RESCUE_MS = 2_500L
+    private const val CACHE_DELAY_MS = 15_000L
+    private const val STALL_RESCUE_MS = 5_000L
+    private const val HEALTHY_RESET_MS = 1_500L
     private const val RECONNECT_STABLE_MS = 5_000L
+    private const val SWITCHBACK_RETRY_MS = 15_000L
+    private const val SWITCHBACK_COOLDOWN_MS = 8_000L
     private const val FADE_MS = 120L
 
     val active = mutableStateOf(false)
@@ -68,16 +71,25 @@ internal object SongFallbackDeck {
     private var stallTrackId = ""
     private var stallJob: Job? = null
     private var reconnectJob: Job? = null
-    private var fadeJob: Job? = null
     private var switchedBackTrackId = ""
+    private var switchedBackAtMs = 0L
     private var rescueInProgress = false
+
+    @Volatile private var curId = ""
+    @Volatile private var curTitle = ""
+    @Volatile private var curArtist = ""
+    @Volatile private var curDurMs = 0L
+    @Volatile private var curPlaying = false
+    @Volatile private var curBuffering = false
+    @Volatile private var curCanRescue = false
 
     private var offlineSongs: List<SongsModel> = emptyList()
     private var offlineIndex: Int = -1
     var onEnded: (() -> Unit)? = null
     var onStateChanged: (() -> Unit)? = null
     var onReconnectHandover: (suspend (id: String, posMs: Long) -> Unit)? = null
-    var onReconnectQueue: (suspend () -> Unit)? = null
+    var onReconnectQueue: (suspend (onlyNew: Boolean) -> Unit)? = null
+    var onSwitchBackComplete: ((app.myspoti.api.PlayerState) -> Unit)? = null
 
     private val audioAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -98,13 +110,22 @@ internal object SongFallbackDeck {
                 p.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         if (active.value) {
-                            playing = p.playWhenReady
+                            playing = p.playWhenReady && p.playerError == null && p.playbackState != Player.STATE_IDLE
                             onStateChanged?.invoke()
                         }
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (active.value && playbackState == Player.STATE_ENDED) {
+                            onEnded?.invoke()
+                        }
+                    }
+
+                    override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        Log.w(TAG, "fallback playback error: ${error.message}")
+                        if (active.value) {
+                            playing = false
+                            onStateChanged?.invoke()
                             onEnded?.invoke()
                         }
                     }
@@ -133,39 +154,109 @@ internal object SongFallbackDeck {
     ) {
         if (active.value) return
         if (id.isBlank()) {
-            cancelWatches()
+            curPlaying = false
+            curBuffering = false
+            curCanRescue = false
+            if (curId.isBlank()) cancelWatches()
             return
         }
+        curId = id
+        curTitle = title
+        curArtist = artist
+        curDurMs = durMs
+        curPlaying = isPlaying
+        curBuffering = isBuffering
+        curCanRescue = canRescue
 
         if (id != lastCacheTrackId) {
             lastCacheTrackId = id
             bgCacheJob?.cancel()
-            if (isPlaying && !DataSaver.effectiveOffline && AppStorage.fallbackCacheMb > 0 && !SongFallbackCache.hasPlayable(id)) {
-                bgCacheJob = scope.launch {
-                    delay(CACHE_DELAY_MS)
-                    if (!active.value && !DataSaver.effectiveOffline && lastCacheTrackId == id) {
-                        SongFallbackCache.cacheInBackground(id, title, artist, durMs)
+            stallJob?.cancel(); stallJob = null; stallTrackId = ""
+            if (switchedBackTrackId != id) switchedBackAtMs = 0L
+        }
+
+        if (bgCacheJob?.isActive != true && !DataSaver.effectiveOffline && AppStorage.fallbackCacheMb > 0 && !SongFallbackCache.hasPlayable(id)) {
+            bgCacheJob = scope.launch {
+                var playedMs = 0L
+                while (isActive && !active.value && curId == id && !DataSaver.effectiveOffline &&
+                    AppStorage.fallbackCacheMb > 0 && !SongFallbackCache.hasPlayable(id)
+                ) {
+                    delay(500)
+                    if (curPlaying && !curBuffering && curCanRescue && curId == id) {
+                        playedMs += 500L
+                        if (playedMs >= CACHE_DELAY_MS) {
+                            SongFallbackCache.cacheInBackground(id, curTitle, curArtist, curDurMs)
+                            return@launch
+                        }
                     }
                 }
             }
         }
 
-        if (canRescue && isPlaying && isBuffering && SongFallbackCache.hasPlayable(id) && switchedBackTrackId != id) {
-            if (stallTrackId != id || stallJob?.isActive != true) {
-                stallTrackId = id
-                stallJob?.cancel()
-                stallJob = scope.launch {
-                    delay(STALL_RESCUE_MS)
-                    if (!active.value && !rescueInProgress && stallTrackId == id &&
-                        SongPlayer.isPlaying() && SongPlayer.isBuffering && SongFallbackCache.hasPlayable(id)
-                    ) {
-                        rescueCurrent(id, SongPlayer.getCurrentPosition(), durMs)
+        if (canRescue && isPlaying && isBuffering && (stallTrackId != id || stallJob?.isActive != true)) {
+            stallTrackId = id
+            stallJob?.cancel()
+            stallJob = scope.launch {
+                var stalledMs = 0L
+                var pausedMs = 0L
+                var healthyMs = 0L
+                while (isActive && !active.value && curId == id) {
+                    delay(250)
+                    if (!curPlaying) {
+                        pausedMs += 250L
+                        if (pausedMs >= 2_000L) {
+                            stallTrackId = ""
+                            return@launch
+                        }
+                        continue
+                    }
+                    pausedMs = 0L
+                    if (curBuffering && curCanRescue) {
+                        healthyMs = 0L
+                        val inCooldown = switchedBackTrackId == id &&
+                            (android.os.SystemClock.elapsedRealtime() - switchedBackAtMs) < SWITCHBACK_COOLDOWN_MS
+                        if (!inCooldown) stalledMs += 250L
+                    } else if (curPlaying && !curBuffering) {
+                        healthyMs += 250L
+                        if (healthyMs >= HEALTHY_RESET_MS) {
+                            if (switchedBackTrackId == id) switchedBackTrackId = ""
+                            stallTrackId = ""
+                            return@launch
+                        }
+                    }
+                    val rescueAfter = if (DataSaver.effectiveOffline) 0L else STALL_RESCUE_MS
+                    if (stalledMs >= rescueAfter && !rescueInProgress && curPlaying && curBuffering && curCanRescue) {
+                        if (SongFallbackCache.hasPlayable(id)) {
+                            rescueCurrent(id, SongPlayer.getCurrentPosition(), curDurMs)
+                            return@launch
+                        } else if (!SongFallbackCache.isCaching(id) && curTitle.isNotBlank() && !DataSaver.effectiveOffline && AppStorage.fallbackCacheMb > 0) {
+                            SongFallbackCache.cacheInBackground(id, curTitle, curArtist, curDurMs)
+                        }
                     }
                 }
             }
-        } else {
-            stallJob?.cancel()
-            stallJob = null
+        }
+    }
+
+    fun onUserPause() {
+        curPlaying = false
+        curBuffering = false
+        stallJob?.cancel(); stallJob = null; stallTrackId = ""
+    }
+
+    /**
+     * Proactively hands playback of the active Spotify track to the cached fallback audio as
+     * soon as the device goes offline so there is no audible stall when Spotify's buffer drains.
+     */
+    fun onOfflineChanged(offline: Boolean) {
+        if (!offline || active.value || rescueInProgress) return
+        val id = curId
+        if (id.isBlank() || !curPlaying || !curCanRescue) return
+        if (!SongFallbackCache.hasPlayable(id)) return
+        scope.launch {
+            if (!active.value && !rescueInProgress && DataSaver.effectiveOffline && curId == id && curPlaying && curCanRescue) {
+                rescueCurrent(id, SongPlayer.getCurrentPosition(), curDurMs)
+            }
         }
     }
 
@@ -178,17 +269,18 @@ internal object SongFallbackDeck {
             p.prepare()
             p.playWhenReady = true
             withTimeoutOrNull(1_500L) {
-                while (p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE) {
+                while ((p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE) && p.playerError == null) {
                     delay(20)
                 }
             }
-            if (p.playbackState != Player.STATE_READY) {
+            if (p.playbackState != Player.STATE_READY || p.playerError != null) {
                 p.stop()
                 return
             }
             val api = app.myspoti.host.android.MyspotiRuntime.spotify
             runCatching { api.player.setLocalMute(true) }
             runCatching { api.player.pause() }
+            p.setAudioAttributes(audioAttrs, true)
             active.value = true
             startedOffline = false
             trackId = id
@@ -209,13 +301,16 @@ internal object SongFallbackDeck {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             var stableSince = 0L
-            while (isActive && active.value && trackId == id && switchedBackTrackId != id) {
-                if (!DataSaver.effectiveOffline) {
+            while (isActive && active.value && trackId == id) {
+                val stalledNow = runCatching { app.myspoti.host.android.MyspotiRuntime.spotify.player.stalled.value }.getOrDefault(false)
+                if (!DataSaver.effectiveOffline && (startedOffline || !stalledNow)) {
                     if (stableSince == 0L) stableSince = System.currentTimeMillis()
                     if (System.currentTimeMillis() - stableSince >= RECONNECT_STABLE_MS) {
                         if (trySwitchBackToSpotify(id)) return@launch
-                        switchedBackTrackId = id
-                        return@launch
+                        // Failed to switch back smoothly (still slow/buffering): keep playing cached audio and retry later.
+                        stableSince = 0L
+                        delay(SWITCHBACK_RETRY_MS)
+                        continue
                     }
                 } else {
                     stableSince = 0L
@@ -226,16 +321,33 @@ internal object SongFallbackDeck {
     }
 
     private suspend fun trySwitchBackToSpotify(id: String): Boolean {
-        val api = app.myspoti.host.android.MyspotiRuntime.spotify
+        val spotify = app.myspoti.host.android.MyspotiRuntime.spotify
+        val api = spotify
         val p = exo ?: return false
-        if (!active.value || trackId != id) return false
+        if (!active.value || trackId != id || !playing) return false
         switchingBack = true
+        suspend fun abortHandover(): Boolean {
+            p.setAudioAttributes(audioAttrs, true)
+            runCatching { api.player.pause() }
+            runCatching { api.player.setLocalMute(false) }
+            return false
+        }
         try {
-            val targetPos = (p.currentPosition + 350L).coerceAtLeast(0L)
+            if (!api.ready.value) {
+                val cameReady = withTimeoutOrNull(15_000L) { api.ready.first { it } } != null
+                if (!cameReady || !active.value || trackId != id || !playing) return false
+            }
+            // Drop ExoPlayer's audio focus listener before starting WebView playback so WebView's
+            // focus request while still muted does not pause ExoPlayer mid-handover.
+            p.setAudioAttributes(audioAttrs, false)
+            val targetPos = (p.currentPosition + 1_200L).coerceAtLeast(0L)
+            runCatching { api.player.cancelRecovery() }
             runCatching { api.player.setLocalMute(true) }
-            if (startedOffline) {
-                val handover = onReconnectHandover ?: return false
-                runCatching { handover(id, targetPos) }
+            val needsHandover = startedOffline || api.player.state.value?.item?.uri?.endsWith(id) != true
+            if (needsHandover) {
+                val handover = onReconnectHandover ?: return abortHandover()
+                val ok = runCatching { handover(id, targetPos) }.isSuccess
+                if (!ok) return abortHandover()
             } else {
                 runCatching { api.player.seek(targetPos) }
                 runCatching { api.player.resume() }
@@ -246,19 +358,45 @@ internal object SongFallbackDeck {
                     s != null && s.item?.uri?.endsWith(id) == true && !s.isPaused && !s.isBuffering
                 }
             }
-            if (ready == null || !active.value || trackId != id) {
-                runCatching { api.player.pause() }
-                runCatching { api.player.setLocalMute(false) }
-                return false
-            }
-            if (startedOffline) {
-                val livePos = ready.positionAt(System.currentTimeMillis())
-                val desiredPos = (p.currentPosition + 250L).coerceAtLeast(0L)
-                if (desiredPos > 2_000L && kotlin.math.abs(livePos - desiredPos) > 2_500L) {
-                    runCatching { api.player.seek(desiredPos) }
+            if (ready == null || !active.value || trackId != id || !playing) return abortHandover()
+
+            // Wait until Spotify's <audio> element actually buffers and advances so cutting over
+            // never leaves the user staring at a spinner or triggers a silent-stall seek pause.
+            val audioReady = withTimeoutOrNull(6_000L) {
+                while (isActive && active.value && trackId == id && playing && !DataSaver.effectiveOffline) {
+                    if (api.player.isLocalAudioPlaying()) return@withTimeoutOrNull true
+                    delay(200L)
                 }
-                runCatching { onReconnectQueue?.invoke() }
+                false
+            } == true
+            if (!audioReady || !active.value || trackId != id || !playing || DataSaver.effectiveOffline) {
+                return abortHandover()
             }
+
+            // Re-align Spotify position tightly with ExoPlayer right before fading over.
+            val sBeforeCut = api.player.state.value
+            val livePos = sBeforeCut?.positionAt(System.currentTimeMillis()) ?: 0L
+            val desiredPos = (p.currentPosition + 300L).coerceAtLeast(0L)
+            if (desiredPos > 1_500L && kotlin.math.abs(livePos - desiredPos) > 1_200L) {
+                runCatching { api.player.seek(desiredPos) }
+                val resynced = withTimeoutOrNull(3_000L) {
+                    while (isActive && active.value && trackId == id && playing && !DataSaver.effectiveOffline) {
+                        if (api.player.isLocalAudioPlaying()) return@withTimeoutOrNull true
+                        delay(150L)
+                    }
+                    false
+                } == true
+                if (!resynced) return abortHandover()
+            }
+
+            val sNow = api.player.state.value
+            val stillOk = active.value && trackId == id && playing && sNow != null &&
+                sNow.item?.uri?.endsWith(id) == true && !sNow.isPaused && !sNow.isBuffering &&
+                !spotify.player.stalled.value
+            if (!stillOk) return abortHandover()
+
+            runCatching { onReconnectQueue?.invoke(!startedOffline) }
+            val cutPos = p.currentPosition
             fadeVolume(p, p.volume, 0f)
             runCatching { api.player.setLocalMute(false) }
             p.stop()
@@ -266,8 +404,10 @@ internal object SongFallbackDeck {
             startedOffline = false
             playing = false
             switchedBackTrackId = id
+            switchedBackAtMs = android.os.SystemClock.elapsedRealtime()
+            sNow?.let { onSwitchBackComplete?.invoke(it) }
             onStateChanged?.invoke()
-            Log.i(TAG, "switched back to Spotify for $id at ${targetPos}ms")
+            Log.i(TAG, "switched back to Spotify for $id at ${cutPos}ms")
             return true
         } finally {
             switchingBack = false
@@ -277,6 +417,7 @@ internal object SongFallbackDeck {
     fun playOffline(song: SongsModel, songs: List<SongsModel>?, posMs: Long = 0L) {
         cancelWatches()
         switchedBackTrackId = ""
+        runCatching { app.myspoti.host.android.MyspotiRuntime.spotify.player.cancelRecovery() }
         val id = song.spotifyTrackId
         if (!SongFallbackCache.hasPlayable(id)) return
         offlineSongs = songs.orEmpty().filter { SongFallbackCache.hasPlayable(it.spotifyTrackId) }
@@ -315,6 +456,7 @@ internal object SongFallbackDeck {
     }
 
     private fun loadOfflineTrack(song: SongsModel, posMs: Long) {
+        runCatching { app.myspoti.host.android.MyspotiRuntime.spotify.player.cancelRecovery() }
         val id = song.spotifyTrackId
         val p = ensurePlayer(handleFocus = true)
         p.volume = 1f
@@ -337,7 +479,9 @@ internal object SongFallbackDeck {
     }
 
     fun resume() {
-        exo?.playWhenReady = true
+        val p = exo ?: return
+        if (p.playbackState == Player.STATE_ENDED) p.seekTo(0L)
+        p.playWhenReady = true
         playing = true
         onStateChanged?.invoke()
     }
@@ -349,7 +493,6 @@ internal object SongFallbackDeck {
 
     fun stop(unmuteSpotify: Boolean = true) {
         cancelWatches()
-        fadeJob?.cancel()
         exo?.stop()
         active.value = false
         startedOffline = false
@@ -365,6 +508,14 @@ internal object SongFallbackDeck {
 
     fun resetTrackGuards() {
         switchedBackTrackId = ""
+        switchedBackAtMs = 0L
+        curId = ""
+        curTitle = ""
+        curArtist = ""
+        curDurMs = 0L
+        curPlaying = false
+        curBuffering = false
+        curCanRescue = false
     }
 
     private fun cancelWatches() {
@@ -374,7 +525,6 @@ internal object SongFallbackDeck {
     }
 
     private suspend fun fadeVolume(player: ExoPlayer, from: Float, to: Float) {
-        fadeJob?.cancel()
         val steps = 4
         val stepMs = FADE_MS / steps
         for (i in 1..steps) {

@@ -3,9 +3,10 @@
 [![Latest Release](https://img.shields.io/github/v/release/vanshnt/Belutify?color=blue)](https://github.com/vanshnt/Belutify/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/vanshnt/Belutify/total?color=green)](https://github.com/vanshnt/Belutify/releases)
 [![Platform](https://img.shields.io/badge/Platform-Android-brightgreen)](https://github.com/vanshnt/Belutify)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **Belutify** is an ad-free Android music client for Spotify, maintained by **[vanshnt](https://github.com/vanshnt)**.
-Revived and continued from the open-source **Myspoti** project (originally by kota-zo & contributors).
+Revived and continued from the open-source **[Myspoti](https://github.com/kota-zo/myspoti)** project (originally by kota-zo & contributors).
 
 <p align="center">
   <img src="docs/screenshots/banner.jpg" alt="Belutify in its two looks: the Immersive home and player, the Classic player and an artist page" width="100%">
@@ -48,7 +49,7 @@ APKs provided:
 **Listening**
 - No ads (see above).
 - Home, search, Browse, New releases, Your Library with folders, artist, album, playlist and profile pages, with Spotify's own content.
-- Pick any song: shuffle (Spotify's, or Myspoti's own that plays every song once before any repeats), Smart Shuffle, the queue (drag to reorder), repeat (all, the song for good, the song once), crossfade, sleep timer.
+- Pick any song: shuffle (Spotify's, or Belutify's own that plays every song once before any repeats), Smart Shuffle, the queue (drag to reorder), repeat (all, the song for good, the song once), crossfade, sleep timer.
 - For extension, downloaded and device songs: a 10-band **equalizer** with presets, playback speed and skip silence; **Stats for nerds** shows the codec, sample rate, bit depth, bitrate and output of what plays.
 - Podcasts and audiobooks, with their own player (speed, ±15 s, mark as played).
 - Spotify Connect, Jam, Bluetooth with your headphones' name, lock screen, notification, widget and Android Auto.
@@ -66,7 +67,7 @@ APKs provided:
 
 **Offline**
 - With a download-source extension installed: download songs, albums, playlists and Liked Songs, in the formats the extension offers (or re-encoded to small AAC on the phone).
-- Downloads are encrypted and stay in Myspoti. Lists you downloaded stay in step with Spotify.
+- Downloads are encrypted and stay in Belutify. Lists you downloaded stay in step with Spotify.
 - Your local audio files too.
 
 **Extensions**
@@ -118,17 +119,17 @@ Two looks, switched in Settings, Display.
 
 ## Questions
 
-**Is it safe for my account?** Myspoti talks to Spotify the way its web player does, and you sign in on Spotify's own page. Blocking ads is still against Spotify's Terms of Use (see the disclaimer below).
+**Is it safe for my account?** Belutify talks to Spotify the way its web player does, and you sign in on Spotify's own page. Blocking ads is still against Spotify's Terms of Use (see the disclaimer below).
 
-**"Spotify refused to play this"?** Some new or free accounts get refused by Spotify. Settings → **Export a diagnostic report** and send it on [Discord](https://discord.gg/QuUvmp7Quh) or in an [issue](https://github.com/kota-zo/myspoti/issues): it holds the app's recent log (what Spotify answered) and your phone's model, never your password or your login tokens.
+**"Spotify refused to play this"?** Some new or free accounts get refused by Spotify. Settings → **Export a diagnostic report** and send it on [Discord](https://discord.gg/QuUvmp7Quh) or in an [issue](https://github.com/kota-zo/Belutify/issues): it holds the app's recent log (what Spotify answered) and your phone's model, never your password or your login tokens.
 
-**Do downloads count in my Wrapped?** They always count in Myspoti's own recap. With **Sync downloaded songs with Spotify** (Settings → Playback, on by default), a downloaded song played online also plays muted on Spotify so your other devices see and control it; whether Spotify counts that play is up to Spotify and not guaranteed. Offline, or with the setting off, the file plays only from the phone and nothing is reported. Streamed songs and music videos count as usual.
+**Do downloads count in my Wrapped?** They always count in Belutify's own recap. With **Sync downloaded songs with Spotify** (Settings → Playback, on by default), a downloaded song played online also plays muted on Spotify so your other devices see and control it; whether Spotify counts that play is up to Spotify and not guaranteed. Offline, or with the setting off, the file plays only from the phone and nothing is reported. Streamed songs and music videos count as usual.
 
 **What leaves my phone?** Your plays go to Spotify. Lyrics are looked up on lyrics sites, song meanings on Genius, translations on Google Translate, music videos on YouTube, and downloads on the hosts your download-source extension names (shown before you install it). Live Radio, once turned on, searches [Radio Browser](https://www.radio-browser.info) and loads each station's logo and stream from that station's own server. Nothing is sent to the developer.
 
 ## Not included
 
-- No DRM circumvention, and no Spotify audio download: offline songs come from the download-source extension you install, and a song it has no file for is marked unavailable. Myspoti ships no download source of its own.
+- No DRM circumvention, and no Spotify audio download: offline songs come from the download-source extension you install, and a song it has no file for is marked unavailable. Belutify ships no download source of its own.
 - No ad is ever marked as heard.
 
 ## Disclaimer
@@ -139,7 +140,7 @@ Not affiliated with or endorsed by Spotify. Spotify is a trademark of Spotify AB
 
 ## Community
 
-News, help and ideas: the [Discord server](https://discord.gg/QuUvmp7Quh). Bugs and requests: [GitHub issues](https://github.com/kota-zo/myspoti/issues).
+News, help and ideas: the [Discord server](https://discord.gg/QuUvmp7Quh). Bugs and requests: [GitHub issues](https://github.com/vanshnt/Belutify/issues).
 
 ## For developers
 
@@ -165,7 +166,7 @@ cd base
 Live API tests (desktop Chrome with a signed-in Web Player):
 
 ```bash
-google-chrome --user-data-dir="$HOME/.myspoti-chrome" --remote-debugging-port=9222
+google-chrome --user-data-dir="$HOME/.Belutify-chrome" --remote-debugging-port=9222
 ./gradlew :host-cdp:test -Pcdp=http://localhost:9222
 ```
 
@@ -175,10 +176,10 @@ Every push builds and tests on GitHub Actions. A `vX.Y.Z` tag publishes a stable
 
 ### BitChord
 
-Myspoti owes a lot to [BitChord](https://github.com/kushagrasinghx/BitChord) by kushagrasinghx and its contributors (GPL-3.0-or-later), in code and in ideas:
+Belutify owes a lot to [BitChord](https://github.com/kushagrasinghx/BitChord) by kushagrasinghx and its contributors (GPL-3.0-or-later), in code and in ideas:
 - **The Immersive look** is ported from it: the player and its mesh backdrop, the swept word-by-word lyrics, the queue panel, the glass tab bar, the top bars, the sheets, the motion and the Home, Search, Library, artist, album, playlist, profile and podcast pages.
 - **The equalizer** of the songs the app plays itself: its filters and the way a change glides.
-- **Ideas** that shaped the app, DJ-style transitions between songs first of all: Myspoti's AutoMix is its own code, but the idea and the way the mix shows in the player come from BitChord's Automix.
+- **Ideas** that shaped the app, DJ-style transitions between songs first of all: Belutify's AutoMix is its own code, but the idea and the way the mix shows in the player come from BitChord's Automix.
 
 Every file taken from BitChord keeps its GPL-3.0-or-later header and names the BitChord file it comes from; the full list is in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md#bitchord--gpl-30-or-later). Thank you, BitChord.
 
@@ -194,7 +195,5 @@ Full notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## License
 
-GPL-3.0. If you reuse this code, you must credit Myspoti, keep the license notices and
-publish your complete source under GPL-3.0. Closed-source or uncredited copies are
-violations and will be reported to the hosting platform (DMCA takedown). See also
-[`AGENTS.md`](AGENTS.md).
+Licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0).
+If you reuse this code, you must credit **Belutify** and **[Myspoti](https://github.com/kota-zo/myspoti)** as the origin, keep the license notices, and publish your complete source under GPL-3.0. Closed-source or uncredited copies are violations. See also [`AGENTS.md`](AGENTS.md).

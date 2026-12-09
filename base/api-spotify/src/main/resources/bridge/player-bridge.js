@@ -507,11 +507,11 @@
     // here too so the host's periodic volume check costs no second call.
     // keyWaits: how many times the element stopped for a decryption key it did not have
     // ("waitingforkey": a licence refused, B4), counted from the first read of it.
-    // -> {paused, muted, volume, level, own, time, readyState, networkState, error, keys, keyWaits, ended, playerVolume, active} | null (no element yet)
+    // -> {paused, muted, volume, level, own, time, readyState, networkState, error, keys, keyWaits, ended, playerVolume, active, noElement?} | null
     'media.state': async () => {
       const player = await localPlayer();
       const el = player && player._player;
-      if (!(el instanceof HTMLMediaElement)) return null;
+      if (!(el instanceof HTMLMediaElement)) return { noElement: true, paused: true, muted: false, level: 0, own: 1, time: 0, active: await activeDevice() };
       if (!el.__mspKeyWatch) {
         el.__mspKeyWatch = true;
         el.addEventListener('waitingforkey', () => { el.__mspKeyWaits = (el.__mspKeyWaits || 0) + 1; });

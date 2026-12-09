@@ -155,7 +155,7 @@ object LyricsApi {
         if (keepFound) synchronized(cache) { cache.values.removeAll { it is Miss || it is Partial } }
         else { cache.clear(); LyricsDisk.clear() }
         health.forgetAll()
-        sourcesTick.value++
+        synchronized(sourcesTick) { sourcesTick.value++ }
     }
 
     /** What is already here for [track], from memory or storage, whole: asks no one. */
@@ -364,6 +364,7 @@ object LyricsApi {
             return dir?.let { java.io.File(it, sha.joinToString("") { b -> "%02x".format(b) } + ".json") }
         }
 
+        @Synchronized
         fun read(key: String): Lyrics? = runCatching {
             val f = file(key)?.takeIf { it.exists() } ?: return null
             val o = JSONObject(f.readText())
@@ -373,6 +374,7 @@ object LyricsApi {
             decode(o)
         }.onFailure { Log.w("LyricsApi", "unreadable lyrics file: ${it.javaClass.simpleName}") }.getOrNull()
 
+        @Synchronized
         fun write(key: String, lyrics: Lyrics) {
             if (!lyrics.synced || !lyrics.uncapped || lyrics.isEmpty) return
             runCatching {
@@ -383,8 +385,10 @@ object LyricsApi {
             }.onFailure { Log.w("LyricsApi", "could not keep lyrics: ${it.javaClass.simpleName}") }
         }
 
+        @Synchronized
         fun drop(key: String) { runCatching { file(key)?.delete() } }
 
+        @Synchronized
         fun clear() { runCatching { dir?.listFiles()?.forEach { it.delete() } } }
 
         private fun prune() {

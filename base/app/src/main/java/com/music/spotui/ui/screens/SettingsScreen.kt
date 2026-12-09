@@ -969,11 +969,13 @@ private fun StorageRows() {
         }
     }
     androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
-        Text("Song fallback cache", color = AppText, fontSize = 16.sp)
+        Text(stringResource(R.string.settings_storage_fallback_cache), color = AppText, fontSize = 16.sp)
         val fbOpen = storage.fallbackCacheMbOpen
         Text(
-            if (fbOpen != null && fbOpen != storage.fallbackCacheMb) "Applies next time the app starts"
-            else "Caches songs in the background while streaming to avoid buffering and play offline",
+            stringResource(
+                if (fbOpen != null && fbOpen != storage.fallbackCacheMb) R.string.settings_storage_media_cache_restart
+                else R.string.settings_storage_fallback_cache_detail
+            ),
             color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
         )
         androidx.compose.foundation.layout.FlowRow(
@@ -1082,7 +1084,8 @@ private fun AboutRow() {
     val check = com.music.spotui.data.api.rememberUpdateCheckState(ctx)
     // Also what "Later" put aside: the card in the app offers it again from here.
     val live = com.music.spotui.updateRelease.value
-    val known = live ?: remember { com.music.spotui.data.api.UpdateChecker.known(ctx) }
+    val cachedKnown = remember { com.music.spotui.data.api.UpdateChecker.known(ctx) }
+    val known = live ?: cachedKnown
     Row(
         Modifier.fillMaxWidth()
             .then(if (known != null) Modifier.clickable { com.music.spotui.updateRelease.value = known } else Modifier)

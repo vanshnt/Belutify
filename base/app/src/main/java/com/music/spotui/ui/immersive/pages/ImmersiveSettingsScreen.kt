@@ -570,6 +570,8 @@ private fun CrossfadePage(back: () -> Unit) {
             row {
                 ImmersiveSwitchRow(stringResource(R.string.settings_automix_segue), checked = automix.segue,
                     onChecked = automix::changeSegue, detail = stringResource(R.string.settings_automix_segue_detail))
+            }
+            row {
                 ImmersiveSwitchRow(stringResource(R.string.settings_automix_session), checked = automix.sessionDj,
                     onChecked = automix::changeSessionDj, detail = stringResource(R.string.settings_automix_session_detail))
             }
@@ -1112,7 +1114,8 @@ private fun AppPage(navController: NavController, back: () -> Unit) {
                     onChecked = { com.music.spotui.data.preferences.AutoUpdateCheckPref.set(ctx, it) }, detail = stringResource(R.string.settings_auto_update_detail))
             }
             row {
-                val known = com.music.spotui.updateRelease.value ?: remember { com.music.spotui.data.api.UpdateChecker.known(ctx) }
+                val cachedKnown = remember { com.music.spotui.data.api.UpdateChecker.known(ctx) }
+                val known = com.music.spotui.updateRelease.value ?: cachedKnown
                 val detail = buildString {
                     if (known != null) appendLine(ctx.getString(R.string.settings_update_available, known.version))
                     check.message?.takeIf { known == null || check.isError }?.let { appendLine(it) }

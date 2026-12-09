@@ -132,6 +132,9 @@ object OfflineStore {
     /** Runs [block], which moves the downloads folder (OfflineAccounts), never during a file's encryption. */
     internal fun <T> moving(block: () -> T): T = synchronized(folderLock) { moves++; block() }
 
+    /** Runs [block] while preventing concurrent background encryption of a file. */
+    internal fun <T> withFileLock(block: () -> T): T = synchronized(folderLock) { block() }
+
     /** Reads the downloads folder again (main thread): another account's downloads were put in its place. */
     fun reopen(context: Context) {
         appContext = context.applicationContext
@@ -224,23 +227,28 @@ object OfflineStore {
 
     fun add(t: OfflineTrack) {
         synchronized(lock) {
-            tracks[t.trackId] = t
-            status.remove(t.trackId)
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                tracks[t.trackId] = t
+                status.remove(t.trackId)
+            }
             writeIndex()
         }
     }
 
-    fun replaceWithPublicUri(trackId: String, uri: String) {
+    fun replaceWithPublicUri(trackId: String, uri: String): Boolean {
         synchronized(lock) {
-            val t = tracks[trackId] ?: return
-            tracks[trackId] = t.copy(file = uri)
+            val t = tracks[trackId] ?: return false
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                tracks[trackId] = t.copy(file = uri)
+            }
             writeIndex()
+            return true
         }
     }
 
     fun remove(trackId: String) {
         synchronized(lock) {
-            val t = tracks.remove(trackId) ?: return
+            val t = androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { tracks.remove(trackId) } ?: return
             if (t.isPublicFile) {
                 if (::appContext.isInitialized) runCatching { appContext.contentResolver.delete(Uri.parse(t.file), null, null) }
             } else {
@@ -256,8 +264,10 @@ object OfflineStore {
     fun removeAll() {
         synchronized(lock) {
             val all = tracks.values.toList()
-            tracks.clear()
-            status.clear()
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                tracks.clear()
+                status.clear()
+            }
             if (::appContext.isInitialized) {
                 all.filter { it.isPublicFile }.forEach {
                     runCatching { appContext.contentResolver.delete(Uri.parse(it.file), null, null) }

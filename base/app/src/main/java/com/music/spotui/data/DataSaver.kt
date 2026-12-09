@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 
 /**
  * Data saver (a switch in the profile menu): on mobile data or another metered network
@@ -72,38 +73,57 @@ object DataSaver {
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    online = hasInternet(cm)
+                    val isOnline = hasInternet(cm)
+                    main.post { Snapshot.withMutableSnapshot { online = isOnline } }
                 }
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    val was = metered
-                    metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                    online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    val newMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    val newOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    if (was && !metered) com.music.spotui.data.offline.OfflineCollections.onUnmetered(app)
-                    // Wi-Fi and mobile data each have their own streaming level.
-                    if (was != metered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
-                    changed()
+                    main.post {
+                        val was = metered
+                        Snapshot.withMutableSnapshot {
+                            metered = newMetered
+                            online = newOnline
+                        }
+                        if (was && !newMetered) com.music.spotui.data.offline.OfflineCollections.onUnmetered(app)
+                        if (was != newMetered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
+                        changed()
+                    }
                 }
                 override fun onLost(network: Network) {
-                    val was = metered
-                    metered = cm.isActiveNetworkMetered
-                    online = hasInternet(cm)
-                    if (was != metered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
-                    changed()
+                    val newMetered = cm.isActiveNetworkMetered
+                    val newOnline = hasInternet(cm, lost = network)
+                    main.post {
+                        val was = metered
+                        Snapshot.withMutableSnapshot {
+                            metered = newMetered
+                            online = newOnline
+                        }
+                        if (was != newMetered) { com.music.spotui.data.preferences.applyStreamingQuality(app); com.music.spotui.extensions.Extensions.networkChanged() }
+                        changed()
+                    }
+                }
+                override fun onUnavailable() {
+                    main.post {
+                        Snapshot.withMutableSnapshot { online = false }
+                        changed()
+                    }
                 }
             })
         }
     }
 
-    private fun hasInternet(cm: ConnectivityManager): Boolean {
+    private fun hasInternet(cm: ConnectivityManager, lost: Network? = null): Boolean {
         val net = cm.activeNetwork ?: return false
+        if (net == lost) return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     fun set(on: Boolean) {
-        enabled = on
+        Snapshot.withMutableSnapshot { enabled = on }
         changed()
         context?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit()?.putBoolean(KEY, on)?.apply()
     }

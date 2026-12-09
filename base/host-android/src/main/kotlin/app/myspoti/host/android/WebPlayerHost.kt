@@ -617,6 +617,16 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
         } else view.loadUrl(playerRoot())
     }
 
+    /** Rebuilds the underlying WebView renderer when reloading the page alone left audio dead. */
+    fun forceRebuild() = main.post {
+        if (newViewAllowed()) {
+            Logbook.log("reload: rebuilding WebView renderer for stalled/silent audio")
+            rebuild()
+        } else {
+            view.loadUrl(playerRoot())
+        }
+    }
+
     /**
      * The page's player started since the page last started: it asked for DRM (Widevine), as it
      * does on every load, or its playback device was registered. A page that never asks never registers its device, and every command

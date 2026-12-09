@@ -53,6 +53,9 @@ object SongFallbackCache {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Job>()
+    private val cachedBacking = ConcurrentHashMap.newKeySet<String>()
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile var onCached: ((String) -> Unit)? = null
 
     @Volatile private var simpleCache: SimpleCache? = null
 
@@ -60,11 +63,18 @@ object SongFallbackCache {
     var cachedIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    private fun publishCachedIds() {
+        val snap = cachedBacking.toSet()
+        mainHandler.post { cachedIds = snap }
+    }
+
     fun uriFor(trackId: String): Uri = Uri.parse("$SCHEME://track/$trackId")
 
     fun cacheKey(trackId: String): String = "$KEY_PREFIX$trackId"
 
     fun hasCached(trackId: String): Boolean = trackId.isNotBlank() && trackId in cachedIds
+
+    fun isCaching(trackId: String): Boolean = trackId.isNotBlank() && inFlight.containsKey(trackId)
 
     fun hasPlayable(trackId: String): Boolean =
         trackId.isNotBlank() && (trackId in cachedIds || OfflineStore.isDownloaded(trackId))
@@ -80,8 +90,8 @@ object SongFallbackCache {
                     override fun onSpanAdded(cache: Cache, span: CacheSpan) = Unit
                     override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
                         val id = span.key.removePrefix(KEY_PREFIX)
-                        if (span.key.startsWith(KEY_PREFIX) && id in cachedIds) {
-                            cachedIds = cachedIds - id
+                        if (span.key.startsWith(KEY_PREFIX) && cache.getCachedBytes(span.key, 0, Long.MAX_VALUE) <= 32_768L) {
+                            if (cachedBacking.remove(id)) publishCachedIds()
                         }
                     }
                     override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) = Unit
@@ -92,7 +102,9 @@ object SongFallbackCache {
                     .filter { it.startsWith(KEY_PREFIX) && c.getCachedBytes(it, 0, Long.MAX_VALUE) > 32_768L }
                     .map { it.removePrefix(KEY_PREFIX) }
                     .toSet()
-                cachedIds = ids
+                cachedBacking.clear()
+                cachedBacking.addAll(ids)
+                publishCachedIds()
             }
         }
 
@@ -118,7 +130,8 @@ object SongFallbackCache {
         inFlight.clear()
         val c = cache(context)
         c.keys.toList().forEach { runCatching { c.removeResource(it) } }
-        cachedIds = emptySet()
+        cachedBacking.clear()
+        publishCachedIds()
     }
 
     /**
@@ -131,13 +144,13 @@ object SongFallbackCache {
         if (hasPlayable(trackId)) return
         if (inFlight.containsKey(trackId)) return
 
-        val job = scope.launch {
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val app = Graph.app
                 val c = cache(app)
                 val key = cacheKey(trackId)
                 if (c.getCachedBytes(key, 0, Long.MAX_VALUE) > 32_768L) {
-                    cachedIds = cachedIds + trackId
+                    if (cachedBacking.add(trackId)) publishCachedIds()
                     return@launch
                 }
 
@@ -175,7 +188,8 @@ object SongFallbackCache {
                 }
 
                 if (c.getCachedBytes(key, 0, Long.MAX_VALUE) > 32_768L) {
-                    cachedIds = cachedIds + trackId
+                    if (cachedBacking.add(trackId)) publishCachedIds()
+                    onCached?.invoke(trackId)
                     Log.d(TAG, "cached fallback for $trackId (${stream.averageBitrate} kbps)")
                 } else {
                     runCatching { c.removeResource(key) }
@@ -190,7 +204,7 @@ object SongFallbackCache {
                 inFlight.remove(trackId)
             }
         }
-        inFlight[trackId] = job
+        if (inFlight.putIfAbsent(trackId, job) == null) job.start() else job.cancel()
     }
 
     internal fun pickAudioStream(streams: List<AudioStream>, maxBitrateKbps: Int): AudioStream? {

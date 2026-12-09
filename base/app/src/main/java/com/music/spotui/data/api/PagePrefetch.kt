@@ -16,9 +16,9 @@ import kotlinx.coroutines.launch
  * oldest deleted; nothing on mobile data or under the data saver.
  */
 object PagePrefetch {
-    private const val COUNT = 4
-    /** Pages kept on storage: the prefetched ones plus a few the user opened since. */
-    const val KEEP = 8
+    private const val COUNT = 20
+    /** Pages kept on storage: the prefetched ones plus recently opened playlists. */
+    const val KEEP = 60
     private const val IDLE_MS = 20_000L
     private const val FRESH_MS = 30 * 60_000L
     private const val MIN_GAP_MS = 10 * 60_000L

@@ -83,9 +83,10 @@ class ShowViewModel constructor(
                 // A failed page may be loaded again (Try again, or opening it anew).
                 if (response is Response.Error) showKey = null
                 val loaded = (response as? Response.Success)?.data ?: return@collect
-                following.value = loaded.show.saved || SongPlayer.library["spotify:show:$showId"] == true
+                val isFollowing = loaded.show.saved || SongPlayer.library["spotify:show:$showId"] == true
+                kotlinx.coroutines.withContext(Dispatchers.Main) { following.value = isFollowing }
                 if (!loaded.audiobook && loaded.items.isNotEmpty()) {
-                    PodcastPrefs.markOpened(showId, loaded.items.maxOf { it.releaseDate }, following.value)
+                    PodcastPrefs.markOpened(showId, loaded.items.maxOf { it.releaseDate }, isFollowing)
                 }
             }
         }
@@ -94,9 +95,11 @@ class ShowViewModel constructor(
         viewModelScope.launch(Dispatchers.IO) {
             val marked = runCatching { api.finishedEpisodes() }.getOrDefault(emptySet())
             if (marked.isEmpty()) return@launch
-            marked.forEach { uri ->
-                val id = uri.substringAfterLast(':')
-                finished["episode:$id"] = true
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                marked.forEach { uri ->
+                    val id = uri.substringAfterLast(':')
+                    finished["episode:$id"] = true
+                }
             }
         }
     }

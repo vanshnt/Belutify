@@ -101,7 +101,7 @@ fun QueueScreen(navController: NavController) {
         ) {
             q.current?.let {
                 item(key = "now") {
-                    QueueHeader(stringResource(R.string.default_notification_channel_name))
+                    QueueHeader(stringResource(R.string.immersive_queue_now_playing))
                     QueueRow(song = it, highlight = true, onClick = {})
                 }
             }
@@ -151,16 +151,23 @@ private fun QueueHeader(text: String, modifier: Modifier = Modifier) {
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun SwipeRemove(item: SongPlayer.QueueItem, content: @Composable () -> Unit) {
+    val currentItem by androidx.compose.runtime.rememberUpdatedState(item)
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
-            if (value != SwipeToDismissBoxValue.Settled) {
-                SongPlayer.removeFromQueue(item)
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                SongPlayer.removeFromQueue(currentItem)
                 true
             } else false
         }
     )
+    androidx.compose.runtime.LaunchedEffect(item) {
+        if (dismissState.currentValue != SwipeToDismissBoxValue.Settled) {
+            dismissState.snapTo(SwipeToDismissBoxValue.Settled)
+        }
+    }
     SwipeToDismissBox(
         state = dismissState,
+        enableDismissFromStartToEnd = false,
         backgroundContent = {
             Box(
                 contentAlignment = Alignment.CenterEnd,

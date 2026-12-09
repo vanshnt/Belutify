@@ -161,6 +161,8 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
 
     /** Reloads the Web Player page (set by the host); used when a stalled player does not recover. */
     @Volatile var reloadHost: (suspend () -> Unit)? = null
+    /** Rebuilds the WebView renderer (set by the host); used when a normal reload fails to restore audio. */
+    @Volatile var rebuildHost: (suspend () -> Unit)? = null
     /**
      * True while Spotify is limiting this client (a storm of `429` on the audio licences): every
      * repair — a reload, a replay, a seek — asks for licences again and makes the limit last.
@@ -377,8 +379,8 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
      * Reloads the page, waits for it, then plays from [s]: the song after it ([next], a song
      * stuck at its end or an ad) or [s] itself where it was (a frozen page).
      */
-    private suspend fun reloadAndPlayOn(s: PlayerState?, next: Boolean = true) {
-        val reload = reloadHost ?: return
+    private suspend fun reloadAndPlayOn(s: PlayerState?, next: Boolean = true, forceRebuild: Boolean = false) {
+        val reload = (if (forceRebuild) rebuildHost else null) ?: reloadHost ?: return
         if (repairsHeld()) { bridge.logger?.invoke("reload held: a sign-in page is open or Spotify is limiting or refusing playback"); return }
         val startedAt = System.currentTimeMillis()
         // A station without an order of ours: what came next on this page, taken before it goes
@@ -710,8 +712,9 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         /** The element has media keys (1) or not (0), and how often it waited for a key ("waitingforkey"); -1: not said. */
         val keys: Int = -1,
         val keyWaits: Int = -1,
+        val noElement: Boolean = false,
     ) {
-        fun describe() = "paused=$paused muted=$muted volume=$level own=$own t=${"%.1f".format(time)} ready=$readyState net=$networkState error=${error ?: "none"} keys=$keys keyWaits=$keyWaits active=$active"
+        fun describe() = "paused=$paused muted=$muted volume=$level own=$own t=${"%.1f".format(time)} ready=$readyState net=$networkState error=${error ?: "none"} keys=$keys keyWaits=$keyWaits active=$active noElement=$noElement"
     }
 
     private suspend fun readMedia(): Media? {
@@ -732,7 +735,22 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
             error = p("error")?.contentOrNull?.takeIf { it != "null" },
             keys = p("keys")?.intOrNull ?: -1,
             keyWaits = p("keyWaits")?.intOrNull ?: -1,
+            noElement = p("noElement")?.booleanOrNull ?: false,
         )
+    }
+
+    /**
+     * True when the page's media element exists, has buffered enough to play ([HAVE_FUTURE_DATA]+),
+     * is not paused, and its audio clock advances over a short window. Used before cutting over from
+     * offline fallback playback so the user never hits a buffering stall right after handover.
+     */
+    suspend fun isLocalAudioPlaying(): Boolean {
+        val m1 = runCatching { readMedia() }.getOrNull() ?: return false
+        if (m1.noElement || m1.error != null || m1.paused || m1.readyState in 0 until HAVE_FUTURE_DATA) return false
+        delay(450L)
+        val m2 = runCatching { readMedia() }.getOrNull() ?: return false
+        if (m2.noElement || m2.error != null || m2.paused || m2.readyState in 0 until HAVE_FUTURE_DATA) return false
+        return kotlin.math.abs(m2.time - m1.time) > 0.15
     }
 
     /** The ad machinery acts on an ad: off on a Premium account, which has none (see [AccountPlan]). */
@@ -753,6 +771,7 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         var remoteAdLogged = false
         var adHeldLogged = false
         var frozenReloadAt = 0L
+        var silentReloads = 0
         /** Consecutive ticks where the page answered nothing (see FROZEN_MISSES). */
         var frozenMisses = 0
         var tick = 0
@@ -970,32 +989,35 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
                 notStalled()
                 continue
             }
-            // Silent: the state says this phone plays, yet its media element stands still.
+            // Silent: the state says this phone plays, yet no audio plays (missing element, error, detached device, or frozen element).
             val fading = fadeBackTo != null || fadeBack?.isActive == true
-            val heardHere = s != null && !s.isPaused && !s.isBuffering && media != null && media.active != false
+            val canJudgeLocal = s != null && !s.isPaused && !s.isBuffering && media != null &&
+                (media.active != false || !pageDeviceJoined()) && !mirroring
+            val heardHere = canJudgeLocal && media != null && !media.noElement && media.error == null
             val playingHere = heardHere && !fading
-            val moved = media != null && !media.paused && kotlin.math.abs(media.time - lastMediaTime) > 0.25
+            val brokenMedia = canJudgeLocal && !fading && !localMuted && !clipHushed && media != null &&
+                (media.noElement || media.error != null || (media.active == false && !pageDeviceJoined()))
+            val moved = media != null && !media.noElement && media.error == null &&
+                !media.paused && kotlin.math.abs(media.time - lastMediaTime) > 0.25
             lastMediaTime = media?.time ?: -1.0
-            silentSince = if (playingHere && !moved) (if (silentSince == 0L) now else silentSince) else 0L
-            // Reported: the clock counted on while nothing was heard. Still over one tick and
-            // waiting for data (or paused) is a stall at once; still over two, whatever the element
-            // says. Not one still tick alone: a song resumed just before it has not moved yet.
-            // Judged through a resume's rise too (a slow network holds the sound right there),
-            // and not reset by a repair as [silentSince] is: the sound is not back yet.
-            stillSince = if (heardHere && !moved) (if (stillSince == 0L) now else stillSince) else 0L
+            silentSince = if ((playingHere && !moved) || brokenMedia) (if (silentSince == 0L) now else silentSince) else 0L
+            stillSince = if ((heardHere && !moved) || brokenMedia) (if (stillSince == 0L) now else stillSince) else 0L
             // An unknown readyState (-1, an older page) is not taken for waiting.
-            val waiting = media != null && (media.paused || media.readyState in 0 until HAVE_FUTURE_DATA)
+            val waiting = media != null && (media.paused || media.noElement || media.readyState in 0 until HAVE_FUTURE_DATA)
             _stalled.value = stillSince != 0L && (waiting || now - stillSince >= WATCH_TICK_MS)
             val silent = silentSince != 0L && now - silentSince >= SILENT_MS
             val reason = s?.let { stallOf(it, now, pausedByUser) } ?: (if (silent) SILENT else null)
             if (repairsHeld()) { key = null; attempts = 0; continue }
-            // A song heard again: a reload for a stale token may be tried again from the first gap.
-            if (playingHere && moved) authReloads = 0
+            // A song heard again: reloads recovered audio cleanly.
+            if (playingHere && moved) {
+                authReloads = 0
+                silentReloads = 0
+            }
             // A silent song repaired once is not silent for [SILENT_MS] after the repair, which
             // reset its count: its attempt is kept while its element still stands, so the next
             // look reloads (reported, 2.3.0: "attempt 1" every 8 s for 4.5 minutes, a seek refused
             // each time, never a reload).
-            if (s == null || reason == null) { if (!silentKept(key, s?.item?.uri, heardHere && !moved)) { key = null; attempts = 0 }; continue }
+            if (s == null || reason == null) { if (!silentKept(key, s?.item?.uri, (heardHere && !moved) || brokenMedia)) { key = null; attempts = 0 }; continue }
             val k = "${s.item?.uri}|$reason"
             val wait = when (reason) { "past the end" -> END_STUCK_MS; SILENT -> 0L; else -> STUCK_MS }
             if (k != key) { key = k; since = now; attempts = 0; if (reason != SILENT) { dueAt = now + wait; continue } }
@@ -1015,8 +1037,8 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
             }
             // A song stuck at its end moves on; one stuck in its middle goes on where it was.
             val onward = reason == "past the end" || reason == "paused at the end"
-            // A frozen page answers nothing: straight to the reload.
-            if (attempts == 1 && !bridge.ping()) attempts = 2
+            // A frozen page or broken audio pipeline (missing element, error, detached device) skips seek and reloads right away.
+            if (attempts == 1 && (!bridge.ping() || brokenMedia)) attempts = 2
             // A licence answered 401 a moment ago: the page's token is stale, a seek only asks the
             // same token again (and is refused while the element waits for its key): the reload.
             if (attempts == 1 && staleTokenStall(now - app.myspoti.spotify.bridge.PageAuth.licenceUnauthorizedAt, media?.keyWaits ?: 0)) {
@@ -1026,7 +1048,10 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
             if (attempts == 1) runCatching { if (onward) playOn(s) else seek(s.positionAt(now)) }
             else {
                 attempts = 0
-                reloadAndPlayOn(if (onward) s else s.copy(positionMs = s.positionAt(now), timestampMs = now), next = onward)
+                if (reason == SILENT) silentReloads++ else silentReloads = 0
+                val doRebuild = silentReloads >= 2
+                if (doRebuild) silentReloads = 0
+                reloadAndPlayOn(if (onward) s else s.copy(positionMs = s.positionAt(now), timestampMs = now), next = onward, forceRebuild = doRebuild)
             }
         }
     }
@@ -1037,6 +1062,7 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
      */
     private suspend fun guardVolume(s: PlayerState?, media: Media?) {
         if (s == null || s.isPaused || s.isBuffering || _adPlaying.value || fadeBackTo != null || fadeBack?.isActive == true) return
+        if (media?.noElement == true) return
         // A ramp of ours under way (a pause's fade, a rise just started): the level is low on purpose.
         if (levelRamps.get() > 0 || System.currentTimeMillis() < levelHeldUntil) return
         // Its volume is set through Connect: with another device playing it would be that device's.
@@ -1093,6 +1119,7 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         // A command acknowledged and never delivered: the page's media element stood still for 10 s
         // while its state may well say "playing". Not a refusal if the user paused, an ad is on or
         // another device plays.
+        if (mirroring) return
         if (late && (pausedByUser || _adPlaying.value || remoteActive)) return
         // Reported (402 on free accounts in some countries): play, seek, shuffle and transfer all
         // refused from the first command of a session, after the host already sent each one again
@@ -1935,6 +1962,35 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         playAsked(contextUri, trackUri, index, positionMs, order, origin = if (mirroring) "mirror" else "user")
     }
 
+    /**
+     * Exact handover play (used when handing over from offline fallback cache): never walks
+     * [onRefused] so a refusal cannot switch playback onto a different/random track.
+     */
+    suspend fun playExact(contextUri: Uri, trackUri: Uri? = null, index: Int? = null, positionMs: Long? = null, order: List<Uri>? = null) {
+        userPlays()
+        playNow(contextUri, trackUri, index, positionMs, order, refusable = false, origin = "offline handover")
+    }
+
+    /**
+     * Clears any pending pre-offline reload/ad/refusal recovery state so a newly reconnected
+     * Web Player cannot resume an old track over offline playback.
+     */
+    fun cancelRecovery() {
+        playingAtLoss = null
+        pickAfterReload = null
+        pickBeforeAd = null
+        pickAfterPause = null
+        onwardAfterPausedAd = null
+        intent = null
+        lastPlay = null
+        lastOrder = null
+        lastIndex = null
+        lastPlayRefusable = false
+        refusalStep = 0
+        adRestore?.cancel()
+        adRestore = null
+    }
+
     /** [play], from the user or from a pick of theirs played again here; [origin] for the log. */
     private suspend fun playAsked(contextUri: Uri, trackUri: Uri?, index: Int?, positionMs: Long?, order: List<Uri>?, origin: String) {
         userMoveAt = System.currentTimeMillis()
@@ -1978,7 +2034,7 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
             return
         }
         pickAfterReload = null
-        playNow(contextUri, trackUri, index, positionMs, order, refusable = true, origin = origin)
+        playNow(contextUri, trackUri, index, positionMs, order, refusable = !mirroring, origin = origin)
     }
 
     /**

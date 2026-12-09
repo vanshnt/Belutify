@@ -143,9 +143,17 @@ object GeniusMeaning {
         try {
             val r = LyricTranslate.translateLines(text.split('\n'), lang) ?: return
             val same = r.sourceLanguage?.substringBefore('-')?.equals(lang.substringBefore('-'), ignoreCase = true) == true
-            if (sameLanguage["${m.url}|$lang"] == null) sameLanguage["${m.url}|$lang"] = same
-            if (!same) translated[k] = r.lines.joinToString("\n")
-        } finally { inFlight.remove(k) }
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                synchronized(inFlight) {
+                    if (sameLanguage["${m.url}|$lang"] == null) sameLanguage["${m.url}|$lang"] = same
+                    if (!same) translated[k] = r.lines.joinToString("\n")
+                }
+            }
+        } finally {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                synchronized(inFlight) { inFlight.remove(k) }
+            }
+        }
     }
 
     /** Everything of [m] translated in the background, the "About" first, then the lines in order. */

@@ -429,15 +429,21 @@ private fun shownRows(queue: SongPlayer.EngineQueue, pending: QueueDragMath.Pend
 @Composable
 private fun QueueEntry(row: QRow, removed: SnapshotStateList<String>, dragging: Boolean, dimmed: Boolean, handle: Modifier) {
     val item = row.item
+    val currentRow by androidx.compose.runtime.rememberUpdatedState(row)
     val dismiss = rememberSwipeToDismissBoxState(confirmValueChange = { value ->
         if (value == SwipeToDismissBoxValue.EndToStart) {
-            removed += row.key
-            SongPlayer.removeFromQueue(item)
+            removed += currentRow.key
+            SongPlayer.removeFromQueue(currentRow.item)
             true
         } else {
             false
         }
     })
+    LaunchedEffect(row.item) {
+        if (dismiss.currentValue != SwipeToDismissBoxValue.Settled) {
+            dismiss.snapTo(SwipeToDismissBoxValue.Settled)
+        }
+    }
     // Carried: a light veil, and the other rows faded, so the titles it passes over do not read
     // through it (seen in a recording, 04/11 19:10). An opaque dark card instead looked like a box
     // dragged along, and lingered after the drop (reported): both go in 160 ms.

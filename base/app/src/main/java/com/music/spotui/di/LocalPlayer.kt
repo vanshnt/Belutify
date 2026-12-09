@@ -1369,6 +1369,7 @@ object LocalPlayer {
         if (fade < 500) return
         preparingFade = true
         val out = build(false)
+        pendingFadeOut = out
         out.volume = 1f
         // The copy starts a little ahead of the main player: it is heard once it is ready.
         out.setMediaItem(item, p.currentPosition + 300)
@@ -1387,7 +1388,12 @@ object LocalPlayer {
                 }
                 out.removeListener(this)
                 preparingFade = false
-                if (!active.value || main.currentMediaItemIndex != index || !main.playWhenReady || !canFade(main)) return out.release()
+                pendingFadeOut = null
+                pendingFadeRunnable?.let(handler::removeCallbacks); pendingFadeRunnable = null
+                if (!active.value || main.currentMediaItemIndex != index || noFadeFor == index ||
+                    !main.playWhenReady || !canFade(main) ||
+                    !CrossfadeRamp.shouldStart(CrossfadePref.seconds, main.duration, main.currentPosition)
+                ) return out.release()
                 // What is left of the song now, not when the copy was asked for: a longer fade would
                 // run past the copy's end, the next song not yet at full volume.
                 val length = minOf(fade, (main.duration - main.currentPosition).coerceAtLeast(0))
@@ -1405,7 +1411,10 @@ object LocalPlayer {
             }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 // Could not start the copy: this song ends as usual.
-                preparingFade = false; noFadeFor = index; out.release()
+                preparingFade = false; noFadeFor = index
+                pendingFadeOut = null
+                pendingFadeRunnable?.let(handler::removeCallbacks); pendingFadeRunnable = null
+                out.release()
             }
         })
         out.prepare()
@@ -1414,17 +1423,30 @@ object LocalPlayer {
         // heard there ("crossfade only works on Wi-Fi", B12). Longer on a metered network (the fade
         // starts later and is shorter, see its length above), and said in the log.
         val ready = if (com.music.spotui.data.DataSaver.metered) FADE_READY_METERED_MS else FADE_READY_MS
-        handler.postDelayed({
+        val timeoutRunnable = Runnable {
             if (preparingFade && outgoing == null) {
                 log("crossfade: the song's second stream not ready in $ready ms, no fade")
-                preparingFade = false; noFadeFor = index; out.release()
+                preparingFade = false; noFadeFor = index
+                pendingFadeOut = null; pendingFadeRunnable = null
+                out.release()
             }
-        }, ready)
+        }
+        pendingFadeRunnable = timeoutRunnable
+        handler.postDelayed(timeoutRunnable, ready)
     }
+
+    private var pendingFadeOut: ExoPlayer? = null
+    private var pendingFadeRunnable: Runnable? = null
 
     /** Ends a fade (done, or interrupted by a skip/seek/stop): the copy goes, the main player is at full volume. */
     private fun endFade() {
         handler.removeCallbacks(tick)
+        pendingFadeRunnable?.let(handler::removeCallbacks); pendingFadeRunnable = null
+        if (preparingFade) {
+            preparingFade = false
+            pendingFadeOut?.let { it.stop(); it.release() }
+            pendingFadeOut = null
+        }
         outgoing?.let { it.stop(); it.release() }
         if (outgoing != null) SongPlayer.onLocalFade(false)
         outgoing = null

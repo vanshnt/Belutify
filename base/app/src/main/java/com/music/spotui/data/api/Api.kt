@@ -149,14 +149,19 @@ class Api constructor(
         }
     }
 
-    /** True once the Web Player is signed in and ready (waits up to 30 s at startup). */
-    private suspend fun ready(): Boolean =
-        withTimeoutOrNull(30_000) { api.ready.first { it } } != null
+    /** True once the Web Player is signed in and ready (fast-fails offline; waits up to 30 s online). */
+    private suspend fun ready(): Boolean {
+        if (api.ready.value) return true
+        if (com.music.spotui.data.DataSaver.effectiveOffline) return false
+        return withTimeoutOrNull(30_000) { api.ready.first { it } } != null
+    }
 
     private suspend fun diskHome(): HomeFeedModel? =
         withContext(Dispatchers.IO) { ScreenCache.home.read() }?.also { HomeCache.home = it }
 
-    private fun notSignedIn() = context.getString(R.string.not_signed_in)
+    private fun notSignedIn() =
+        if (com.music.spotui.data.DataSaver.effectiveOffline) context.getString(R.string.offline_page_unavailable)
+        else context.getString(R.string.not_signed_in)
 
     // ── Mapping ──
 
@@ -891,7 +896,9 @@ class Api constructor(
     suspend fun getAlbumPage(albumId: String, stored: Boolean = true): Flow<Response<ContextPageModel>> = flow {
         emit(Response.Loading())
         val uri = "spotify:album:$albumId"
-        val saved = if (stored) withContext(Dispatchers.IO) { ScreenCache.albumPage(albumId).read() } else null
+        val saved = if (stored) withContext(Dispatchers.IO) {
+            ScreenCache.albumPage(albumId).read() ?: ScreenCache.offlinePage(albumId).read()
+        } else null
         if (saved != null) {
             SongPlayer.registerContext(saved.tracks.map { it.url }, uri)
             emit(Response.Success(saved))
@@ -966,7 +973,7 @@ class Api constructor(
         // The first songs are asked for together with the playlist's details, not after them.
         val flowScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext())
         fun startFirstPage() = flowScope.async(Dispatchers.IO) {
-            runCatching { api.playlists.tracks(uri, 0, 100) }
+            runCatching { api.playlists.tracks(uri, 0, 100) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         }
         var firstPage = if (fresh == null) startFirstPage() else null
         val pl = runCatching { api.playlists.playlist(uri) }.getOrElse {
@@ -1012,9 +1019,9 @@ class Api constructor(
             // A playlist without a cover of its own shows the mosaic of its songs' albums, as in the official app.
             val cover = header.coverUri.ifBlank { com.music.spotui.ui.components.mosaicCoverFor(songs.take(200).map { it.coverUri }) }
             val model = header.copy(coverUri = cover, metaLine = meta, tracks = songs.toList(), complete = done)
-            if (done && !failed) {
+            if ((done && !failed) || (saved == null && !failed && songs.size in 1..PLAYLIST_PAGE)) {
                 ScreenCache.page(playlistId).write(model)
-                ScreenCache.prunePages(30)
+                ScreenCache.prunePages(PagePrefetch.KEEP)
             }
             return Response.Success(model)
         }
@@ -1031,7 +1038,7 @@ class Api constructor(
             if (offsets.isNotEmpty()) {
                 val gate = kotlinx.coroutines.sync.Semaphore(PLAYLIST_PARALLEL)
                 coroutineScope {
-                    val jobs = offsets.map { o -> async(Dispatchers.IO) { gate.withPermit { runCatching { api.playlists.tracks(uri, o, PLAYLIST_PAGE) }.getOrNull() } } }
+                    val jobs = offsets.map { o -> async(Dispatchers.IO) { gate.withPermit { runCatching { api.playlists.tracks(uri, o, PLAYLIST_PAGE) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() } } }
                     var lastEmit = System.currentTimeMillis()
                     for ((i, job) in jobs.withIndex()) {
                         val page = job.await()
@@ -1169,4 +1176,4 @@ private const val PLAYLIST_EMIT_MS = 350L
 /** A Liked Songs list read in full is trusted this long: only its newest page is read again. */
 private const val LIKED_FULL_MS = 24 * 3_600_000L
 /** Album pages kept on storage. */
-private const val ALBUM_PAGES_KEPT = 30
+private const val ALBUM_PAGES_KEPT = 60

@@ -221,6 +221,10 @@ object SongPlayer {
     )
     private val _queue = mutableStateOf(EngineQueue())
     private var onlineQueueBackup: EngineQueue? = null
+    @Volatile private var offlineContextTracks: List<SongsModel> = emptyList()
+    @Volatile private var offlineContextUri: String = ""
+    @Volatile private var offlineQueuedEdited: Boolean = false
+    private val offlineHistory = ArrayDeque<SongsModel>()
     private var apiQueue: app.myspoti.api.Queue? = null
 
     /** What the now-playing screen needs beyond the track itself. */
@@ -257,19 +261,32 @@ object SongPlayer {
         SongFallbackDeck.onReconnectHandover = { id, posMs ->
             handoverOfflineToSpotify(id, posMs)
         }
-        SongFallbackDeck.onReconnectQueue = {
-            handoverOfflineQueueToSpotify()
+        SongFallbackDeck.onReconnectQueue = { onlyNew ->
+            handoverOfflineQueueToSpotify(onlyNew)
+        }
+        SongFallbackDeck.onSwitchBackComplete = { sNow ->
+            offlineContextTracks = emptyList()
+            offlineContextUri = ""
+            offlineQueuedEdited = false
+            offlineHistory.clear()
+            onlineQueueBackup = null
+            applyState(sNow)
         }
         SongFallbackDeck.onEnded = {
             if (!com.music.spotui.data.DataSaver.effectiveOffline) {
                 val wasOfflineSession = SongFallbackDeck.startedOffline
-                val nextOfflineItem = if (wasOfflineSession) popNextCachedFromQueue() else null
-                val ctx = _nowPlaying.value.contextUri.ifBlank { null }
+                val nextOfflineItem = if (wasOfflineSession) popAnyFromQueue() else null
+                val ctx = (_nowPlaying.value.contextUri.ifBlank { offlineContextUri }).ifBlank { null }
+                val savedContextTracks = offlineContextTracks.takeIf { it.isNotEmpty() }
                 SongFallbackDeck.stop()
                 if (wasOfflineSession) {
                     if (nextOfflineItem != null) {
-                        playSong(nextOfflineItem.url, contextUri = ctx, askExtensions = false)
+                        playSong(nextOfflineItem.url, contextUri = ctx, songs = savedContextTracks, askExtensions = false)
                     } else {
+                        offlineContextTracks = emptyList()
+                        offlineContextUri = ""
+                        offlineHistory.clear()
+                        onlineQueueBackup = null
                         playing = false
                         boundState?.updatePlayingState(false)
                         pushNotification(null, boundState?.likeState?.value ?: false)
@@ -278,10 +295,29 @@ object SongPlayer {
                     next(by = "fallback end")
                 }
             } else {
-                val nxt = SongFallbackDeck.nextOffline() ?: popNextCachedFromQueue()?.also {
-                    SongFallbackDeck.playOffline(it, null, 0L)
+                val mode = _repeatMode.value
+                val cur = _queue.value.current
+                when {
+                    mode == 2 || mode == 3 -> {
+                        if (mode == 3) setRepeatMode(LocalRepeat.OFF)
+                        if (cur != null && com.music.spotui.data.offline.SongFallbackCache.hasPlayable(cur.spotifyTrackId)) {
+                            SongFallbackDeck.playOffline(cur, null, 0L)
+                            playOfflineSong(cur)
+                        } else {
+                            SongFallbackDeck.seekTo(0L); SongFallbackDeck.pause()
+                        }
+                    }
+                    else -> {
+                        val nxt = popNextCachedFromQueue() ?: if (mode == 1) loopCachedFromStart() else null
+                        if (nxt != null) {
+                            SongFallbackDeck.playOffline(nxt, null, 0L)
+                            playOfflineSong(nxt)
+                        } else {
+                            SongFallbackDeck.seekTo(0L)
+                            SongFallbackDeck.pause()
+                        }
+                    }
                 }
-                if (nxt != null) playOfflineSong(nxt) else SongFallbackDeck.pause()
             }
         }
         scope.launch {
@@ -289,17 +325,31 @@ object SongPlayer {
                 .distinctUntilChanged()
                 .collect { off ->
                     if (off) {
-                        val cur = _queue.value
-                        if (onlineQueueBackup == null) onlineQueueBackup = cur
-                        _queue.value = filterQueueForOffline(cur)
-                    } else {
-                        onlineQueueBackup?.let { saved ->
-                            onlineQueueBackup = null
-                            if (!LocalPlayer.active.value && !SongFallbackDeck.active.value) {
-                                _queue.value = saved
-                            }
+                        if (!LocalPlayer.active.value) {
+                            val cur = _queue.value
+                            if (onlineQueueBackup == null) onlineQueueBackup = cur
+                            _queue.value = filterQueueForOffline(cur)
+                            SongFallbackDeck.onOfflineChanged(true)
                         }
-                        apiQueue?.let(::applyQueue)
+                    } else {
+                        if (LocalPlayer.active.value) return@collect
+                        if (offlineContextTracks.isNotEmpty()) {
+                            rebuildQueueWithAllContextTracks()
+                        } else if (onlineQueueBackup != null) {
+                            restoreOnlineNextUpFromBackup()
+                            if (!SongFallbackDeck.active.value) {
+                                onlineQueueBackup = null
+                                val needsSync = offlineQueuedEdited || _queue.value.queued.any { it.uid.startsWith("offline-") }
+                                if (needsSync) {
+                                    scope.launch {
+                                        handoverOfflineQueueToSpotify(onlyNew = !offlineQueuedEdited)
+                                        offlineQueuedEdited = false
+                                    }
+                                }
+                            }
+                        } else if (!SongFallbackDeck.active.value) {
+                            apiQueue?.let(::applyQueue)
+                        }
                     }
                 }
         }
@@ -751,6 +801,11 @@ object SongPlayer {
             return
         }
         if (LocalPlayer.active.value && engineWhileLocal(s)) return
+        if (!SongFallbackDeck.active.value && !LocalPlayer.active.value && !routing &&
+            !ConnectMirror.running && !s.isPaused && api.player.localMute
+        ) {
+            command { api.player.setLocalMute(false) }
+        }
         // Spotify's server still shows the song played before the local-player session saved at exit.
         if (com.music.spotui.data.preferences.LastSession.engineStateIsStale(savedSource, savedAtMs, s.timestampMs, s.isPaused)) return
         if (resumeWhenReady) {
@@ -1016,8 +1071,17 @@ object SongPlayer {
             nextUp = items(q.nextUp),
         )
         if (com.music.spotui.data.DataSaver.effectiveOffline) {
-            onlineQueueBackup = full
-            _queue.value = filterQueueForOffline(full)
+            if (onlineQueueBackup == null) {
+                onlineQueueBackup = full
+                _queue.value = filterQueueForOffline(full)
+            } else {
+                onlineQueueBackup = onlineQueueBackup?.copy(nextUp = full.nextUp)
+                val filtered = filterQueueForOffline(full)
+                _queue.value = _queue.value.copy(
+                    current = full.current ?: _queue.value.current,
+                    nextUp = filtered.nextUp,
+                )
+            }
         } else {
             onlineQueueBackup = null
             _queue.value = full
@@ -1309,19 +1373,42 @@ object SongPlayer {
                 } else null
             }
             if (match != null) {
+                AppShuffle.clear()
                 LocalPlayer.stop()
                 cancelBurst()
+                val ctx = if (alone) "" else (contextUri ?: contextRegistry[song].orEmpty())
+                if (songs != null) {
+                    offlineContextTracks = songs
+                    offlineContextUri = ctx
+                    offlineHistory.clear()
+                    val allIdx = songs.indexOfFirst { it.spotifyTrackId == match.spotifyTrackId }
+                    val allUpcoming = if (allIdx >= 0) songs.drop(allIdx + 1) else songs.filter { it.spotifyTrackId != match.spotifyTrackId }
+                    onlineQueueBackup = EngineQueue(
+                        current = match,
+                        nextUp = allUpcoming.mapIndexed { i, it ->
+                            QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "online-all-$i-${it.spotifyTrackId}", "fallback")
+                        },
+                    )
+                } else if (offlineContextTracks.none { it.spotifyTrackId == match.spotifyTrackId }) {
+                    offlineContextTracks = emptyList()
+                    offlineContextUri = ""
+                    offlineHistory.clear()
+                }
                 SongFallbackDeck.playOffline(match, songs, positionMs ?: 0L)
                 val cachedList = songs.orEmpty().filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
-                val idx = cachedList.indexOfFirst { it.spotifyTrackId == match.spotifyTrackId }
-                val upcoming = if (idx >= 0) cachedList.drop(idx + 1) else cachedList.filter { it.spotifyTrackId != match.spotifyTrackId }
+                val upcoming = if (isShuffleOn()) {
+                    cachedList.filter { it.spotifyTrackId != match.spotifyTrackId }.shuffled()
+                } else {
+                    val idx = cachedList.indexOfFirst { it.spotifyTrackId == match.spotifyTrackId }
+                    if (idx >= 0) cachedList.drop(idx + 1) else cachedList.filter { it.spotifyTrackId != match.spotifyTrackId }
+                }
                 _queue.value = EngineQueue(
                     current = match,
                     nextUp = upcoming.mapIndexed { i, it ->
                         QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "offline-$i-${it.spotifyTrackId}", "fallback")
                     },
                 )
-                playOfflineSong(match, contextUri ?: contextRegistry[song].orEmpty())
+                playOfflineSong(match, ctx)
             } else {
                 val msg = if (com.music.spotui.data.DataSaver.active) app.myspoti.engine.R.string.data_saver_blocked
                 else app.myspoti.engine.R.string.offline_not_cached
@@ -1329,6 +1416,11 @@ object SongPlayer {
             }
             return
         }
+        offlineContextTracks = emptyList()
+        offlineContextUri = ""
+        offlineQueuedEdited = false
+        offlineHistory.clear()
+        onlineQueueBackup = null
         SongFallbackDeck.stop()
         SongFallbackDeck.resetTrackGuards()
         if (askExtensions && com.music.spotui.extensions.AudioRoute.asks(routedId, com.music.spotui.extensions.Extensions.hasAudioSource())) {
@@ -1898,6 +1990,7 @@ object SongPlayer {
     /** [send] false: the engine has paused already (the sleep timer's fade). */
     private fun pauseSilently(send: Boolean = true) {
         if (SongFallbackDeck.active.value) { SongFallbackDeck.pause(); return }
+        SongFallbackDeck.onUserPause()
         if (LocalPlayer.active.value) { LocalPlayer.pause(); return }
         intendPaused()
         positionMs = getCurrentPosition(); positionAt = SystemClock.elapsedRealtime(); playing = false
@@ -1941,15 +2034,42 @@ object SongPlayer {
         Haptics.click()
         if (SongFallbackDeck.active.value) {
             if (com.music.spotui.data.DataSaver.effectiveOffline) {
-                val nxt = SongFallbackDeck.nextOffline() ?: popNextCachedFromQueue()?.also {
-                    SongFallbackDeck.playOffline(it, null, 0L)
+                val nxt = popNextCachedFromQueue()
+                if (nxt != null) {
+                    SongFallbackDeck.playOffline(nxt, null, 0L)
+                    playOfflineSong(nxt)
                 }
-                if (nxt != null) playOfflineSong(nxt)
                 return
             }
+            val wasOfflineSession = SongFallbackDeck.startedOffline
+            val nxt = if (wasOfflineSession) popAnyFromQueue() else null
+            val ctx = (_nowPlaying.value.contextUri.ifBlank { offlineContextUri }).ifBlank { null }
+            val savedTracks = offlineContextTracks.takeIf { it.isNotEmpty() }
             SongFallbackDeck.stop()
+            if (wasOfflineSession) {
+                if (nxt != null) {
+                    playSong(nxt.url, contextUri = ctx, songs = savedTracks, askExtensions = false)
+                } else {
+                    offlineContextTracks = emptyList()
+                    offlineContextUri = ""
+                    offlineHistory.clear()
+                    onlineQueueBackup = null
+                    playing = false
+                    boundState?.updatePlayingState(false)
+                    pushNotification(null, boundState?.likeState?.value ?: false)
+                }
+                return
+            }
         }
         if (LocalPlayer.active.value) { LocalPlayer.next(); return }
+        if (com.music.spotui.data.DataSaver.effectiveOffline) {
+            val nxt = popNextCachedFromQueue() ?: if (_repeatMode.value == 1) loopCachedFromStart() else null
+            if (nxt != null) {
+                SongFallbackDeck.playOffline(nxt, null, 0L)
+                playOfflineSong(nxt)
+            }
+            return
+        }
         cancelRepeatOnce("next")
         com.music.spotui.extensions.Extensions.skipAsked("forward")
         // Spotify is refusing licences: every skip asks for one more and makes the limit last
@@ -2156,10 +2276,36 @@ object SongPlayer {
         if (SongFallbackDeck.active.value) {
             if (SongFallbackDeck.position() > 3_000L) { SongFallbackDeck.seekTo(0L); return }
             if (com.music.spotui.data.DataSaver.effectiveOffline) {
-                SongFallbackDeck.prevOffline()?.let { playOfflineSong(it) } ?: SongFallbackDeck.seekTo(0L)
+                val prev = offlineHistory.removeLastOrNull()
+                if (prev != null) {
+                    val q = _queue.value
+                    val curItem = q.current?.let {
+                        QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "offline-back-${System.nanoTime()}", "fallback")
+                    }
+                    _queue.value = q.copy(
+                        current = prev,
+                        nextUp = if (curItem != null) listOf(curItem) + q.nextUp else q.nextUp,
+                    )
+                    SongFallbackDeck.playOffline(prev, null, 0L)
+                    playOfflineSong(prev)
+                } else {
+                    SongFallbackDeck.seekTo(0L)
+                }
                 return
             }
+            val wasOfflineSession = SongFallbackDeck.startedOffline
+            val prev = if (wasOfflineSession) offlineHistory.removeLastOrNull() else null
+            val ctx = (_nowPlaying.value.contextUri.ifBlank { offlineContextUri }).ifBlank { null }
+            val savedTracks = offlineContextTracks.takeIf { it.isNotEmpty() }
             SongFallbackDeck.stop()
+            if (wasOfflineSession) {
+                if (prev != null) {
+                    playSong(prev.url, contextUri = ctx, songs = savedTracks, askExtensions = false)
+                } else {
+                    playSong(_nowPlaying.value.uri, contextUri = ctx, songs = savedTracks, askExtensions = false)
+                }
+                return
+            }
         }
         if (LocalPlayer.active.value) { LocalPlayer.previous(); return }
         cancelRepeatOnce("previous")
@@ -2214,6 +2360,25 @@ object SongPlayer {
      */
     fun shufflePlay(songs: List<SongsModel>, askExtensions: Boolean = true) {
         if (songs.isEmpty()) return
+        registerSongs(songs)
+        if (com.music.spotui.data.DataSaver.effectiveOffline) {
+            val cached = songs.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+            if (cached.isEmpty()) {
+                val msg = if (com.music.spotui.data.DataSaver.active) app.myspoti.engine.R.string.data_saver_blocked
+                else app.myspoti.engine.R.string.offline_not_cached
+                main.post { android.widget.Toast.makeText(Graph.app, msg, android.widget.Toast.LENGTH_SHORT).show() }
+                return
+            }
+            val firstCached = cached.random()
+            boundState?.shuffle?.value = true
+            playSong(
+                song = firstCached.url,
+                contextUri = contextRegistry[songs.first().url],
+                songs = songs,
+                askExtensions = false,
+            )
+            return
+        }
         val first = if (askExtensions && com.music.spotui.extensions.Extensions.hasAudioSource()) com.music.spotui.extensions.AudioRoute.shufflePick(songs) else null
         if (askExtensions && first == null) com.music.spotui.extensions.Extensions.audioSkipped()?.let {
             app.myspoti.host.android.Logbook.log("audio: $it, Spotify shuffles the list")
@@ -2284,7 +2449,27 @@ object SongPlayer {
         Haptics.toggle(on)
         // Neither of these has a page state to bring the news to the media session.
         if (LocalPlayer.active.value) LocalPlayer.setShuffle(on)
-        else if (!AppShuffle.toggle(on)) { setPageShuffle(on); return }
+        else if (com.music.spotui.data.DataSaver.effectiveOffline || (SongFallbackDeck.active.value && SongFallbackDeck.startedOffline)) {
+            boundState?.shuffle?.value = on
+            val q = _queue.value
+            val curId = q.current?.spotifyTrackId
+            val baseNext = if (!on && offlineContextTracks.isNotEmpty()) {
+                val idx = offlineContextTracks.indexOfFirst { it.spotifyTrackId == curId }
+                val after = if (idx >= 0) offlineContextTracks.drop(idx + 1) else offlineContextTracks.filter { it.spotifyTrackId != curId }
+                if (com.music.spotui.data.DataSaver.effectiveOffline) {
+                    after.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+                } else after
+            } else {
+                val existing = q.nextUp.map { it.song }
+                if (on) existing.shuffled() else existing
+            }
+            _queue.value = q.copy(
+                nextUp = baseNext.mapIndexed { i, it ->
+                    QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "offline-shuf-$i-${it.spotifyTrackId}", "fallback")
+                }
+            )
+            if (!com.music.spotui.data.DataSaver.effectiveOffline) setPageShuffle(on)
+        } else if (!AppShuffle.toggle(on)) { setPageShuffle(on); return }
         pushNotification(null, boundState?.likeState?.value ?: false)
     }
 
@@ -3188,10 +3373,12 @@ object SongPlayer {
     fun skipTo(item: QueueItem) {
         // Its index found now: a row shown in a just-dragged order carries the index it had before (see localIndex).
         if (item.provider == LOCAL) { localIndex(item)?.let(LocalPlayer::skipTo); return }
-        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+        if (com.music.spotui.data.DataSaver.effectiveOffline || (SongFallbackDeck.active.value && SongFallbackDeck.startedOffline)) {
+            val offline = com.music.spotui.data.DataSaver.effectiveOffline
             val trackId = item.song.spotifyTrackId
-            if (!com.music.spotui.data.offline.SongFallbackCache.hasPlayable(trackId)) return
+            if (offline && !com.music.spotui.data.offline.SongFallbackCache.hasPlayable(trackId)) return
             val q = _queue.value
+            q.current?.let { offlineHistory.addLast(it) }
             val qIdx = q.queued.indexOfFirst { it === item || (it.uid == item.uid && it.uri == item.uri) }
             if (qIdx >= 0) {
                 _queue.value = q.copy(current = item.song, queued = q.queued.drop(qIdx + 1))
@@ -3203,10 +3390,18 @@ object SongPlayer {
                     _queue.value = q.copy(current = item.song)
                 }
             }
-            SongFallbackDeck.playOffline(item.song, null, 0L)
-            playOfflineSong(item.song)
+            if (offline) {
+                SongFallbackDeck.playOffline(item.song, null, 0L)
+                playOfflineSong(item.song)
+            } else {
+                val ctx = (_nowPlaying.value.contextUri.ifBlank { offlineContextUri }).ifBlank { null }
+                val savedTracks = offlineContextTracks.takeIf { it.isNotEmpty() }
+                SongFallbackDeck.stop()
+                playSong(item.song.url, contextUri = ctx, songs = savedTracks, askExtensions = false)
+            }
             return
         }
+        if (SongFallbackDeck.active.value) SongFallbackDeck.stop()
         cancelBurst()
         playedByHand = item.uri
         val id = trackIdOf(item.uri)
@@ -3222,6 +3417,10 @@ object SongPlayer {
     fun clearQueue() {
         if (LocalPlayer.active.value) { LocalPlayer.clearQueued(); return }
         _queue.value = _queue.value.copy(queued = emptyList())
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            offlineQueuedEdited = true
+            return
+        }
         command { api.player.clearQueue() }
     }
 
@@ -3257,6 +3456,7 @@ object SongPlayer {
         if (queueMovesInFlight.get() == 0) staleOrders.clear()
         staleOrders += shown.queued.map { it.uri } to shown.nextUp.map { it.uri }
         _queue.value = shown.copy(queued = queued, nextUp = nextUp)
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) offlineQueuedEdited = true
     }
 
     /** A move of a Spotify queue row, run as [queueCommand]; see [queueMovesInFlight]. */
@@ -3338,7 +3538,10 @@ object SongPlayer {
         // drag removed whichever song had taken that place.
         if (item.provider == LOCAL) { localIndex(item)?.let(LocalPlayer::remove); return }
         _queue.value = _queue.value.let { q -> q.copy(queued = q.queued - item, nextUp = q.nextUp - item) }
-        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) return
+        if (com.music.spotui.data.DataSaver.effectiveOffline || SongFallbackDeck.active.value) {
+            offlineQueuedEdited = true
+            return
+        }
         queueCommand {
             val a = liveItem(item) ?: return@queueCommand
             api.player.removeFromQueue(listOf(a))
@@ -3380,8 +3583,8 @@ object SongPlayer {
     private fun filterQueueForOffline(q: EngineQueue): EngineQueue {
         fun keep(item: QueueItem) = item.provider == LOCAL ||
             com.music.spotui.data.offline.SongFallbackCache.hasPlayable(item.song.spotifyTrackId)
+        // Keep user-inserted queue songs (queued) as-is; only filter context nextUp to cached songs.
         return q.copy(
-            queued = q.queued.filter(::keep),
             nextUp = q.nextUp.filter(::keep),
         )
     }
@@ -3391,6 +3594,7 @@ object SongPlayer {
         val nextItem = (q.queued + q.nextUp).firstOrNull {
             com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.song.spotifyTrackId)
         } ?: return null
+        q.current?.let { offlineHistory.addLast(it) }
         _queue.value = q.copy(
             current = nextItem.song,
             queued = q.queued.filterNot { it === nextItem },
@@ -3399,25 +3603,129 @@ object SongPlayer {
         return nextItem.song
     }
 
+    private fun loopCachedFromStart(): SongsModel? {
+        val pool = offlineContextTracks.ifEmpty {
+            listOfNotNull(_queue.value.current)
+        }.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+        if (pool.isEmpty()) return null
+        val ordered = if (isShuffleOn()) pool.shuffled() else pool
+        val first = ordered.first()
+        val rest = ordered.drop(1)
+        _queue.value = _queue.value.copy(
+            current = first,
+            queued = emptyList(),
+            nextUp = rest.mapIndexed { i, it ->
+                QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "offline-loop-$i-${it.spotifyTrackId}", "fallback")
+            },
+        )
+        return first
+    }
+
+    private fun popAnyFromQueue(): SongsModel? {
+        val q = _queue.value
+        val nextItem = q.queued.firstOrNull() ?: q.nextUp.firstOrNull() ?: return null
+        q.current?.let { offlineHistory.addLast(it) }
+        _queue.value = q.copy(
+            current = nextItem.song,
+            queued = q.queued.filterNot { it === nextItem },
+            nextUp = q.nextUp.filterNot { it === nextItem },
+        )
+        return nextItem.song
+    }
+
+    private fun restoreOnlineNextUpFromBackup() {
+        val saved = onlineQueueBackup ?: return
+        val q = _queue.value
+        val curId = q.current?.spotifyTrackId
+        val queuedIds = q.queued.map { it.song.spotifyTrackId }.toSet()
+        val playedIds = offlineHistory.map { it.spotifyTrackId }.toSet()
+        val pool = saved.nextUp
+        val idx = if (curId != null) pool.indexOfFirst { it.song.spotifyTrackId == curId } else -1
+        val afterCur = if (idx >= 0) pool.drop(idx + 1) else pool
+        val restored = afterCur.filter {
+            val id = it.song.spotifyTrackId
+            id.isBlank() || (id != curId && id !in queuedIds && id !in playedIds)
+        }
+        _queue.value = q.copy(nextUp = restored)
+        boundState?.updateQueue(restored.map { it.song })
+    }
+
+    private fun rebuildQueueWithAllContextTracks() {
+        val all = offlineContextTracks
+        if (all.isEmpty()) return
+        val q = _queue.value
+        val curId = q.current?.spotifyTrackId
+        val queuedIds = q.queued.map { it.song.spotifyTrackId }.toSet()
+        val playedIds = offlineHistory.map { it.spotifyTrackId }.toSet()
+        val remaining = if (isShuffleOn()) {
+            all.filter { it.spotifyTrackId.isNotBlank() && it.spotifyTrackId != curId && it.spotifyTrackId !in queuedIds && it.spotifyTrackId !in playedIds }.shuffled()
+        } else {
+            val idx = all.indexOfFirst { it.spotifyTrackId == curId }
+            val ordered = if (idx >= 0) all.drop(idx + 1) else all
+            ordered.filter { it.spotifyTrackId.isNotBlank() && it.spotifyTrackId != curId && it.spotifyTrackId !in queuedIds && it.spotifyTrackId !in playedIds }
+        }
+        val nextUpItems = remaining.mapIndexed { i, it ->
+            QueueItem(it, SPOTIFY_TRACK_PREFIX + it.spotifyTrackId, "online-restored-$i-${it.spotifyTrackId}", "fallback")
+        }
+        _queue.value = q.copy(nextUp = nextUpItems)
+        boundState?.updateQueue(remaining)
+    }
+
     private suspend fun handoverOfflineToSpotify(id: String, posMs: Long) {
         val trackUri = SPOTIFY_TRACK_PREFIX + id
-        val ctx = _nowPlaying.value.contextUri.takeIf { it.isNotBlank() }
-        val nextUpUris = _queue.value.nextUp.map { it.uri }
-        if (ctx != null) {
-            val order = (listOf(trackUri) + nextUpUris).distinct()
-            api.player.play(ctx, trackUri = trackUri, positionMs = posMs, order = order)
+        val ctx = (_nowPlaying.value.contextUri.ifBlank { offlineContextUri }).takeIf { it.isNotBlank() }
+        val shuffled = isShuffleOn()
+        val queuedIds = _queue.value.queued.map { it.song.spotifyTrackId }.toSet()
+        val playedIds = offlineHistory.map { it.spotifyTrackId }.toSet()
+        val allRemainingUris = if (offlineContextTracks.isNotEmpty() && shuffled) {
+            offlineContextTracks.mapNotNull {
+                it.spotifyTrackId.takeIf { tid -> tid.isNotBlank() && tid != id && tid !in queuedIds && tid !in playedIds }
+                    ?.let { tid -> SPOTIFY_TRACK_PREFIX + tid }
+            }.shuffled()
         } else {
-            api.player.play(trackUri)
+            _queue.value.nextUp.map { it.uri }.filter { it != trackUri }
+        }
+        val spotifyPlayer = MyspotiRuntime.spotify.player
+        spotifyPlayer.cancelRecovery()
+        // Always start handover with Spotify shuffle off so passing a custom order or trackUri
+        // plays the exact currently playing song instead of shuffling onto another track.
+        api.player.setShuffle(false)
+        if (ctx != null) {
+            val order = (listOf(trackUri) + allRemainingUris).distinct()
+            spotifyPlayer.playExact(ctx, trackUri = trackUri, positionMs = posMs, order = order)
+            val landed = kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                api.player.state.first { s -> s != null && s.item?.uri?.endsWith(id) == true && !s.isPaused }
+            }
+            if (landed != null) {
+                if (shuffled && !com.music.spotui.data.preferences.AppShufflePref.on) {
+                    runCatching { api.player.setShuffle(true) }
+                }
+                return
+            }
+            // Context handover did not land on the current song: fall back to playing the exact track directly.
+            spotifyPlayer.playExact(trackUri, positionMs = posMs)
+            if (allRemainingUris.isNotEmpty()) {
+                allRemainingUris.chunked(QUEUE_BATCH).forEach { api.player.addToQueue(it) }
+            }
+        } else {
+            spotifyPlayer.playExact(trackUri, positionMs = posMs)
+            if (allRemainingUris.isNotEmpty()) {
+                allRemainingUris.chunked(QUEUE_BATCH).forEach { api.player.addToQueue(it) }
+            }
         }
     }
 
-    private suspend fun handoverOfflineQueueToSpotify() {
-        val queuedUris = _queue.value.queued.map { it.uri }
-        if (queuedUris.isNotEmpty()) {
-            queuedUris.chunked(QUEUE_BATCH).asReversed().forEach { batch ->
-                api.player.playNext(batch)
-            }
+    private suspend fun handoverOfflineQueueToSpotify(onlyNew: Boolean = false) {
+        val syncFull = onlyNew && offlineQueuedEdited
+        if (syncFull) runCatching { api.player.clearQueue() }
+        val items = if (onlyNew && !syncFull) _queue.value.queued.filter { it.uid.startsWith("offline-") } else _queue.value.queued
+        val batches = items.map { it.uri }.chunked(QUEUE_BATCH)
+        batches.asReversed().forEachIndexed { i, batch ->
+            val before = api.player.queue.value
+            api.player.playNext(batch)
+            if (i < batches.lastIndex) awaitQueue { it !== before }
         }
+        offlineQueuedEdited = false
     }
 
     private fun playOfflineSong(song: SongsModel, contextUri: String = _nowPlaying.value.contextUri) {

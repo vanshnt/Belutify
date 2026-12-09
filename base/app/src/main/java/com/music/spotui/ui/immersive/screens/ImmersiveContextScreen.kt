@@ -402,7 +402,19 @@ private fun ImmersiveContextContent(navController: NavController, vm: ContextVie
         isThisContext && playing -> SongPlayer.pause()
         isThisContext -> SongPlayer.play()
         p.tracks.isNotEmpty() && SmartShuffle.on.value == p.uri -> vm.playSmart(p, null)
-        p.tracks.isNotEmpty() -> vm.play(p, if (shuffle) p.tracks.random() else sort.apply(p.tracks).first(), sort)
+        p.tracks.isNotEmpty() -> {
+            val offline = com.music.spotui.data.DataSaver.effectiveOffline
+            val pool = if (offline) {
+                p.tracks.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+            } else {
+                p.tracks
+            }
+            if (offline && pool.isEmpty()) {
+                Toast.makeText(context, context.getString(R.string.offline_not_cached), Toast.LENGTH_SHORT).show()
+            } else {
+                vm.play(p, if (shuffle) pool.random() else sort.apply(pool).first(), sort)
+            }
+        }
         else -> Unit
     }
     fun toggleSmart() {
@@ -422,9 +434,19 @@ private fun ImmersiveContextContent(navController: NavController, vm: ContextVie
     fun onShuffle() {
         if (p.tracks.isEmpty()) return
         if (smart) return vm.playSmart(p, null)
+        val offline = com.music.spotui.data.DataSaver.effectiveOffline
+        val pool = if (offline) {
+            p.tracks.filter { com.music.spotui.data.offline.SongFallbackCache.hasPlayable(it.spotifyTrackId) }
+        } else {
+            p.tracks
+        }
+        if (offline && pool.isEmpty()) {
+            Toast.makeText(context, context.getString(R.string.offline_not_cached), Toast.LENGTH_SHORT).show()
+            return
+        }
         playerVm.updateShuffleState(true)
-        val others = if (isThisContext) p.tracks.filter { it.id != currentSongId } else p.tracks
-        vm.play(p, others.ifEmpty { p.tracks }.random(), sort)
+        val others = if (isThisContext) pool.filter { it.id != currentSongId } else pool
+        vm.play(p, others.ifEmpty { pool }.random(), sort)
     }
 
     val listState = rememberLazyListState()

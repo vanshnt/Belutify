@@ -41,6 +41,8 @@ import java.util.concurrent.TimeUnit
 internal class ControlRelay(private val view: WebView, private val fingerprint: Fingerprint) {
     /** The page's player registered its playback device (it started, and takes commands). */
     @Volatile var onDeviceRegistered: (() -> Unit)? = null
+    /** Called for relayed Widevine licence or manifest answers so [WebPlayerHost] logs and enforces rate limits. */
+    @Volatile var onPlaybackAssetAnswer: ((url: String, status: Int, headers: List<Pair<String, String>>) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
 
     /** The guarded fallback channel of a WebView without web message listeners (see [PlayerChannel]). */
@@ -140,15 +142,21 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
         }
         val id = m.optInt("id", -1).takeIf { it >= 0 } ?: return
         val body = if (m.isNull("body")) null else m.optString("body")
-        send(id, m.optString("doc"), m.optString("url"), m.optString("method", "GET"), m.optJSONObject("headers") ?: JSONObject(), body)
+        val bodyB64 = if (m.isNull("bodyB64")) null else m.optString("bodyB64")
+        send(id, m.optString("doc"), m.optString("url"), m.optString("method", "GET"), m.optJSONObject("headers") ?: JSONObject(), body, bodyB64)
     }
 
-    private fun send(id: Int, doc: String, url: String, method: String, given: JSONObject, body: String?) {
+    private fun send(id: Int, doc: String, url: String, method: String, given: JSONObject, body: String?, bodyB64: String? = null) {
         if (!isRelayed(url)) {
             reply(id, doc, 0, "{}", "")
             return
         }
         val built = relayHeaders(given, identity, fingerprint.userAgent, fallbackLanguage, fingerprint.secChUa)
+        val sentBytes = when {
+            bodyB64 != null -> runCatching { android.util.Base64.decode(bodyB64, android.util.Base64.DEFAULT) }.getOrNull()
+            body != null -> body.toByteArray()
+            else -> null
+        }
         // The registration goes out as the real Web Player sends it, except for its name: the phone's
         // own (see [deviceName]) replaces "Web Player (Chrome)".
         val registration = body != null && app.myspoti.spotify.bridge.AdBlock.isDeviceRegistration(method, url)
@@ -181,9 +189,11 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
             rewritten
         } else body
         val asked = android.os.SystemClock.uptimeMillis()
-        // A refused command (or a refused registration) is sent again another way before the page
-        // hears of it (see RelayRoutes): a Chromium network stack, then the other address family.
-        val retriable = COMMAND.containsMatchIn(url) || registration
+        // A refused command (or a refused registration / DRM manifest or licence) is sent again
+        // another way before the page hears of it (see RelayRoutes): a Chromium network stack, then
+        // the other address family.
+        val drmOrManifest = url.contains("/widevine-license/") || url.contains("/manifests/") || url.contains("/storage-resolve/")
+        val retriable = COMMAND.containsMatchIn(url) || registration || drmOrManifest
         val tried = ArrayList<RelayRoute>()
         // What each route answered, for the 402 matrix (the first refused command of the session).
         val rows = ArrayList<String>()
@@ -208,7 +218,7 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
         fun attempt(route: RelayRoute) {
             tried += route
             val began = android.os.SystemClock.uptimeMillis()
-            fetch(route, url, method, built, sent) { answer, error ->
+            fetch(route, url, method, built, sentBytes ?: sent?.toByteArray(), bodyB64 != null) { answer, error ->
                 val via = if (route == RelayRoute.DEFAULT) "" else " via $route"
                 if (command) app.myspoti.spotify.report.Refusal402.attempt(kind, shortRoute(route), answer?.code, android.os.SystemClock.uptimeMillis() - began,
                     answer?.headers.orEmpty(), answer?.text.orEmpty())
@@ -225,7 +235,7 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
                     }
                     return@fetch
                 }
-                val refused = answer.code == 402 || (registration && answer.code == 403)
+                val refused = answer.code == 402 || ((registration || drmOrManifest) && answer.code == 403) || (drmOrManifest && answer.code >= 500)
                 if (refused && retriable) {
                     if (refusal == null) {
                         refusal = answer
@@ -257,11 +267,12 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
     private class Answer(
         val code: Int,
         val headers: List<Pair<String, String>>,
-        val text: String,
+        val rawBytes: ByteArray,
         val protocol: String,
         val tls: String?,
         val family: IpFamily?,
     ) {
+        val text: String by lazy { String(rawBytes, Charsets.UTF_8) }
         fun header(name: String) = headers.lastOrNull { it.first.equals(name, true) }?.second
     }
 
@@ -272,21 +283,21 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
     }
 
     /** Sends one relayed request over [route]; [done] gets the answer, or null and why it failed. */
-    private fun fetch(route: RelayRoute, url: String, method: String, headers: Headers, sent: String?, done: (Answer?, String?) -> Unit) {
+    private fun fetch(route: RelayRoute, url: String, method: String, headers: Headers, sentBytes: ByteArray?, isBinaryBody: Boolean, done: (Answer?, String?) -> Unit) {
         if (route == RelayRoute.HTTP_ENGINE && android.os.Build.VERSION.SDK_INT >= 34) {
-            PlatformStack.fetch(view.context.applicationContext, url, method, headers, sent) { code, heads, text, protocol, error ->
-                done(if (error == null) Answer(code, heads, text, protocol, null, null) else null, error)
+            PlatformStack.fetch(view.context.applicationContext, url, method, headers, sentBytes, isBinaryBody) { code, heads, bytes, protocol, error ->
+                done(if (error == null) Answer(code, heads, bytes, protocol, null, null) else null, error)
             }
             return
         }
         if (route == RelayRoute.CRONET) {
-            CronetStack.fetch(url, method, headers, sent) { code, heads, text, protocol, error ->
-                done(if (error == null) Answer(code, heads, text, protocol, null, null) else null, error)
+            CronetStack.fetch(url, method, headers, sentBytes, isBinaryBody) { code, heads, bytes, protocol, error ->
+                done(if (error == null) Answer(code, heads, bytes, protocol, null, null) else null, error)
             }
             return
         }
         // Bytes, not a String body: OkHttp would append "; charset=utf-8" to the content type.
-        val payload = if (method == "GET" || method == "HEAD") null else (sent ?: "").toByteArray().toRequestBody(null)
+        val payload = if (method == "GET" || method == "HEAD") null else (sentBytes ?: ByteArray(0)).toRequestBody(null)
         val tag = RelayTag()
         val request = Request.Builder().url(url).headers(headers).method(method, payload).tag(RelayTag::class.java, tag).build()
         clientFor(route).newCall(request).enqueue(object : Callback {
@@ -295,7 +306,7 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
             override fun onResponse(call: Call, response: Response) {
                 val answer = runCatching {
                     response.use {
-                        Answer(it.code, it.headers.map { h -> h.first to h.second }, it.body.string(), it.protocol.toString(),
+                        Answer(it.code, it.headers.map { h -> h.first to h.second }, it.body.bytes(), it.protocol.toString(),
                             it.handshake?.tlsVersion?.javaName, tag.family)
                     }
                 }
@@ -364,6 +375,9 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
             }
         if (debuggable && registration) Logbook.log("registration answered: ${text.take(500)}")
         if (debuggable && AD_MARK.containsMatchIn(text)) keepAdSample(method, url, body, text)
+        if (url.contains("/widevine-license/") || url.contains("/manifests/") || url.contains("/storage-resolve/")) {
+            onPlaybackAssetAnswer?.invoke(url, it.code, it.headers)
+        }
         // An ad in the queue Spotify sends: the song before it goes on to the next song
         // instead, before the page sees the queue (see AdBlock.withoutAds).
         val given = if (url.contains("/track-playback/")) app.myspoti.spotify.bridge.AdBlock.withoutAds(text) else null
@@ -371,6 +385,13 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
         // Marked as holding an ad, yet left as it was: why (which marker, what kept it), once per reason.
         if (given == null && url.contains("/track-playback/") && AD_MARK.containsMatchIn(text))
             app.myspoti.spotify.bridge.AdBlock.whyKept(text)?.takeIf { it != lastAdKept }?.let { why -> lastAdKept = why; Logbook.log("ad kept in the queue: $why") }
+        val isBinaryResponse = url.contains("/widevine-license/") ||
+            it.header("content-type")?.let { ct -> "octet-stream" in ct || "protobuf" in ct } == true
+        if (isBinaryResponse) {
+            val b64 = android.util.Base64.encodeToString(it.rawBytes, android.util.Base64.NO_WRAP)
+            reply(id, doc, it.code, out.toString(), b64, binary = true)
+            return
+        }
         val sent = given?.first ?: text
         // The songs' media manifests, for extensions to read (spotify.media).
         if (it.code in 200..299 && url.contains("/track-playback/")) app.myspoti.spotify.bridge.MediaManifests.record(sent)
@@ -383,11 +404,11 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
         reply(id, doc, it.code, out.toString(), sent)
     }
 
-    private fun reply(id: Int, doc: String, status: Int, headersJson: String, body: String) {
+    private fun reply(id: Int, doc: String, status: Int, headersJson: String, body: String, binary: Boolean = false) {
         val posted = android.os.SystemClock.uptimeMillis()
         // Quoted here, on the network thread: a large reply (a track-playback state machine) was
         // quoted on the main thread, which also draws the app and runs every tap behind it.
-        val script = "window.__mspNetDone && window.__mspNetDone($id, $status, ${JSONObject.quote(headersJson)}, ${JSONObject.quote(body)}, ${JSONObject.quote(doc)})"
+        val script = "window.__mspNetDone && window.__mspNetDone($id, $status, ${JSONObject.quote(headersJson)}, ${JSONObject.quote(body)}, ${JSONObject.quote(doc)}, $binary)"
         main.post { replyNow(id, script, posted) }
     }
 
@@ -539,7 +560,7 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
          * Login and consent hosts stay out: their flows post forms and redirect, and a relay would
          * have to reproduce every step exactly to sign in.
          */
-        private val RELAYED = Regex("^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.spotify\\.com/(connect-state|track-playback)/v1/")
+        private val RELAYED = Regex("^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.spotify\\.com/((connect-state|track-playback|widevine-license)/v1|manifests/v9|storage-resolve/v2)/")
         private val NOT_RELAYED = Regex("^https://(accounts|challenge|www)\\.spotify\\.com/")
 
         /**
@@ -843,8 +864,21 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
                 if (window.__mspMuted || window.__mspHushed) { this.muted = false; this.volume = 0.001; }
                 return play.apply(this, arguments);
               };
-              const relayed = /^https:\/\/([a-z0-9-]+\.)*spotify\.com\/(connect-state|track-playback)\/v1\//;
+              const relayed = /^https:\/\/([a-z0-9-]+\.)*spotify\.com\/((connect-state|track-playback|widevine-license)\/v1|manifests\/v9|storage-resolve\/v2)\//;
               const notRelayed = /^https:\/\/(accounts|challenge|www)\.spotify\.com\//;
+              const assetNet = /widevine-license|\/manifests\/|\/storage-resolve\//;
+              const toB64 = buf => {
+                const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+                let bin = '';
+                for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+                return btoa(bin);
+              };
+              const fromB64 = b64 => {
+                const bin = atob(b64 || '');
+                const u8 = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                return u8;
+              };
               // The play reports (REPORTS on the host side), relayed only once this page's device
               // is registered: until then the page boots exactly as in 2.0.1.
               const reports = /^https:\/\/([a-z0-9-]+\.)*spotify\.com\/melody\/v1\/msg\//;
@@ -894,7 +928,7 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
                 }, 10000);
               };
               const direct = (url, init) => original.call(window, url, init).then(r => { tell(r.status, url, false, init && init.body); return r; });
-              window.__mspNetDone = (id, status, headers, body, from) => {
+              window.__mspNetDone = (id, status, headers, body, from, binary) => {
                 if (from !== doc) {
                   try { window.MyspotiNet.postMessage(JSON.stringify({ type: 'stale', id })); } catch (e) { /* host gone */ }
                   return;
@@ -903,10 +937,14 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
                 if (!p) return;
                 pending.delete(id);
                 if (!status) return p.reject(new TypeError('Failed to fetch'));
+                if (assetNet.test(p.url) && window.MyspotiHost) {
+                  try { window.MyspotiHost.postMessage(JSON.stringify({ type: 'net', url: p.url.split('?')[0].slice(0, 160), status, bytes: body ? body.length : 0, ms: Date.now() - p.t0 })); } catch (e) { /* host gone */ }
+                }
                 if (status >= 200 && status < 300 && p.method === 'POST' && registration.test(p.url)) registered = true;
                 const relayedAnswer = () => {
                   const noBody = status === 204 || status === 205 || status === 304;
-                  return new Response(noBody ? null : body, { status, headers: JSON.parse(headers) });
+                  const payload = noBody ? null : (binary ? fromB64(body) : body);
+                  return new Response(payload, { status, headers: JSON.parse(headers) });
                 };
                 if (status === 402 && command.test(p.url) && !window.__mspDirect) {
                   original.call(window, p.url, p.init).then(r => {
@@ -923,17 +961,19 @@ internal class ControlRelay(private val view: WebView, private val fingerprint: 
               window.fetch = function (input, init) {
                 const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : null);
                 const body = init && init.body;
-                const report = registered && !!url && reports.test(url) && typeof body === 'string' &&
+                const isBin = body != null && (body instanceof ArrayBuffer || ArrayBuffer.isView(body));
+                const isStr = typeof body === 'string';
+                const report = registered && !!url && reports.test(url) && isStr &&
                   ((init && init.method) || 'GET').toUpperCase() === 'POST';
-                if (!url || !(relayed.test(url) || report) || notRelayed.test(url) || (body != null && typeof body !== 'string')) return original.apply(this, arguments);
+                if (!url || !(relayed.test(url) || report) || notRelayed.test(url) || (body != null && !isStr && !isBin)) return original.apply(this, arguments);
                 if (window.__mspDirect && command.test(url)) return direct(url, init);
                 const headers = {};
                 new Headers((init && init.headers) || {}).forEach((v, k) => { headers[k] = v; });
                 const method = ((init && init.method) || 'GET').toUpperCase();
                 return new Promise((resolve, reject) => {
                   const id = ++seq;
-                  pending.set(id, { resolve, reject, url, init, method });
-                  window.MyspotiNet.postMessage(JSON.stringify({ id, doc, url, method, headers, body: body == null ? null : body }));
+                  pending.set(id, { resolve, reject, url, init, method, t0: Date.now() });
+                  window.MyspotiNet.postMessage(JSON.stringify({ id, doc, url, method, headers, body: isStr ? body : null, bodyB64: isBin ? toB64(body) : null }));
                 });
               };
             })();

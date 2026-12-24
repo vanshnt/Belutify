@@ -79,6 +79,23 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
     fun licenceRefusedWithin(ms: Long): Boolean =
         licenceRefusedAt != 0L && android.os.SystemClock.elapsedRealtime() - licenceRefusedAt < ms
 
+    /** Records HTTP errors on Widevine licence / manifest responses whether from WebView or [ControlRelay]. */
+    private fun recordPlaybackAssetAnswer(url: String, statusCode: Int, headers: List<Pair<String, String>>) {
+        if (url.contains("widevine-license")) {
+            if (statusCode == 429) onLicenseLimited()
+            else if (statusCode in 400..599) licenceRefusedAt = android.os.SystemClock.elapsedRealtime()
+            headers.firstOrNull { it.first.equals("retry-after", true) }
+                ?.let { app.myspoti.spotify.report.Refusal402.licenceRetryAfter(it.second) }
+            if (statusCode >= 400 && licenseAnswersLogged++ < LICENSE_ANSWERS_LOGGED) {
+                val h = headers
+                    .filter { (k, _) -> k.lowercase() in LICENSE_HEADERS }
+                    .joinToString(", ") { (k, v) -> "${k.lowercase()}=${v.take(60)}" }
+                Logbook.log("licence answer $statusCode: $h")
+            }
+        } else if (url.contains("/manifests/") && statusCode >= 400) {
+            licenceRefusedAt = android.os.SystemClock.elapsedRealtime()
+        }
+    }
     private fun onLicenseLimited() = synchronized(license429) {
         val now = android.os.SystemClock.elapsedRealtime()
         license429.addLast(now)
@@ -294,6 +311,7 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
         // Playback control requests leave from the app, without the WebView's X-Requested-With.
         relay = ControlRelay(this, fingerprint).also {
             it.onDeviceRegistered = { drmAsked = true; main.removeCallbacks(drmWatch) }
+            it.onPlaybackAssetAnswer = ::recordPlaybackAssetAnswer
             it.install()
         }
         val webView = this
@@ -418,20 +436,7 @@ class WebPlayerHost(private val context: Context) : BridgeHost {
                     playerPageFailed("http ${response.statusCode}")
                 if (request.isForMainFrame && _loginLoad.value != LoginLoad.NONE && LoginLoad.isSpotifyAccounts(request.url.toString()) && response.statusCode >= 500)
                     loginFailed("http ${response.statusCode}")
-                if (request.url.path?.contains("widevine-license") == true) {
-                    if (response.statusCode == 429) onLicenseLimited()
-                    else if (response.statusCode in 400..499) licenceRefusedAt = android.os.SystemClock.elapsedRealtime()
-                    response.responseHeaders.entries.firstOrNull { it.key.equals("retry-after", true) }
-                        ?.let { app.myspoti.spotify.report.Refusal402.licenceRetryAfter(it.value) }
-                    // A refused licence (403 seen on a new sign-in, 429 on others) says why in its
-                    // headers at best; nothing else of the answer reaches the app. A few per page.
-                    if (response.statusCode >= 400 && licenseAnswersLogged++ < LICENSE_ANSWERS_LOGGED) {
-                        val h = response.responseHeaders.entries
-                            .filter { (k, _) -> k.lowercase() in LICENSE_HEADERS }
-                            .joinToString(", ") { (k, v) -> "${k.lowercase()}=${v.take(60)}" }
-                        Logbook.log("licence answer ${response.statusCode}: $h")
-                    }
-                }
+                recordPlaybackAssetAnswer(request.url.toString(), response.statusCode, response.responseHeaders.entries.map { it.key to it.value })
             }
 
             override fun onPageFinished(view: WebView, url: String) {

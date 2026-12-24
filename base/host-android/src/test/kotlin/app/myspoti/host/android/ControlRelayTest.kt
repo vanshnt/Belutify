@@ -26,10 +26,15 @@ class ControlRelayTest {
         assertFalse(ControlRelay.isRelayed("https://gew4-spclient.spotify.com/gabo-receiver-service/public/v3/events"))
     }
 
-    @Test fun `sign-in, audio and pages stay with the WebView`() {
+    @Test fun `DRM licences and manifests leave from the app without WebView headers`() {
+        assertTrue(ControlRelay.isRelayed("https://gew4-spclient.spotify.com/widevine-license/v1/audio/license"))
+        assertTrue(ControlRelay.isRelayed("https://gae2-spclient.spotify.com/manifests/v9/json/sources/9841/options/supports_drm"))
+        assertTrue(ControlRelay.isRelayed("https://gae2-spclient.spotify.com/storage-resolve/v2/files/interactive/prefetch/abc"))
+    }
+
+    @Test fun `sign-in and audio CDN stay with the WebView`() {
         assertFalse(ControlRelay.isRelayed("https://accounts.spotify.com/melody/v1/x"))
         assertFalse(ControlRelay.isRelayed("https://audio-fa.scdn.co/audio/abc"))
-        assertFalse(ControlRelay.isRelayed("https://gew4-spclient.spotify.com/widevine-license/v1/audio/license"))
     }
 
     // 402 diagnostics: what a refused session's report carries, never an id, a token or a name.

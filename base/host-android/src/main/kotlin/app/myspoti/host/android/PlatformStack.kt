@@ -53,8 +53,9 @@ internal object PlatformStack {
         url: String,
         method: String,
         headers: Headers,
-        sent: String?,
-        done: (code: Int, headers: List<Pair<String, String>>, text: String, protocol: String, error: String?) -> Unit,
+        sentBytes: ByteArray?,
+        isBinaryBody: Boolean = false,
+        done: (code: Int, headers: List<Pair<String, String>>, rawBytes: ByteArray, protocol: String, error: String?) -> Unit,
     ) {
         val out = ByteArrayOutputStream()
         val callback = object : UrlRequest.Callback {
@@ -72,22 +73,24 @@ internal object PlatformStack {
             }
 
             override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) =
-                done(info.httpStatusCode, info.headers.asList.map { it.key to it.value }, out.toString(Charsets.UTF_8.name()), info.negotiatedProtocol, null)
+                done(info.httpStatusCode, info.headers.asList.map { it.key to it.value }, out.toByteArray(), info.negotiatedProtocol, null)
 
             override fun onFailed(request: UrlRequest, info: UrlResponseInfo?, error: HttpException) =
-                done(0, emptyList(), "", "", error.message ?: "failed")
+                done(0, emptyList(), ByteArray(0), "", error.message ?: "failed")
 
-            override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) = done(0, emptyList(), "", "", "canceled")
+            override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) = done(0, emptyList(), ByteArray(0), "", "canceled")
         }
         runCatching {
             val builder = engine(context).newUrlRequestBuilder(url, executor, callback).setHttpMethod(method)
             headers.forEach { (name, value) -> if (!name.equals("Accept-Encoding", true)) builder.addHeader(name, value) }
             if (method != "GET" && method != "HEAD") {
-                // This stack refuses a body without a type: the one a browser's fetch gives a string body.
-                if (headers["Content-Type"] == null) builder.addHeader("Content-Type", "text/plain;charset=UTF-8")
-                builder.setUploadDataProvider(BytesUpload((sent ?: "").toByteArray()), executor)
+                // This stack refuses a body without a type: binary bodies default to octet-stream, strings to text/plain.
+                if (headers["Content-Type"] == null) {
+                    builder.addHeader("Content-Type", if (isBinaryBody) "application/octet-stream" else "text/plain;charset=UTF-8")
+                }
+                builder.setUploadDataProvider(BytesUpload(sentBytes ?: ByteArray(0)), executor)
             }
             builder.build().start()
-        }.onFailure { done(0, emptyList(), "", "", it.message ?: "not sent") }
+        }.onFailure { done(0, emptyList(), ByteArray(0), "", it.message ?: "not sent") }
     }
 }

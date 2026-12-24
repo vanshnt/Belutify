@@ -181,6 +181,8 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
 
     /** Audio licences Spotify refused (403) in a row, see [onLicence]. */
     private val licenceRefusals = LicenceRefusals(LICENCE_REFUSALS, LICENCE_REFUSALS_MS)
+    /** Server-side audio licence or manifest 5xx failures in a row, see [onLicence]. */
+    private val serverStreamFailures = LicenceRefusals(STREAM_FAILURES, STREAM_FAILURES_MS)
     /**
      * Spotify refuses this account its audio licences (see [LicenceRefusals]): playback was paused
      * once and the user told, and nothing is repaired (no reload, no replay, no seek: each asks for
@@ -196,6 +198,9 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
     private val _licencesRefused = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /** Spotify refuses this account its audio licences: playback was paused, the UI says so. */
     val licencesRefused: kotlinx.coroutines.flow.SharedFlow<Unit> = _licencesRefused
+    private val _streamBlocked = kotlinx.coroutines.flow.MutableSharedFlow<NowPlaying?>(extraBufferCapacity = 1)
+    /** Emitted when DRM/manifest errors or a skip chain forces Spotify playback to halt so fallback audio can rescue it. */
+    val streamBlocked: kotlinx.coroutines.flow.SharedFlow<NowPlaying?> = _streamBlocked
 
     /** True from the pause the refusal made until the user plays: an ad the page is stuck on meanwhile is the refusal's, not an ad. */
     val licencesHeld: Boolean get() = licenceRefusedHold
@@ -214,26 +219,34 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         val status = (msg["status"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull ?: 0
         val now = System.currentTimeMillis()
         val s = _state.value
-        if (pageLicences++ < PAGE_LICENCES_LOGGED)
+        if ("widevine-license" in url && pageLicences++ < PAGE_LICENCES_LOGGED)
             bridge.logger?.invoke("page licence #$pageLicences: $status ${url.substringAfter("widevine-license", url).take(60)} on ${s?.item?.uri ?: "nothing"}, ${if (pageReadyAt > 0) "${now - pageReadyAt} ms after ready" else "page not ready"}")
         // The page's token is stale: not a refusal of the account's licences (see PageAuth).
         if (status == 401) app.myspoti.spotify.bridge.PageAuth.unauthorized("page licence", licence = true)
-        if (status != 403 || !LicenceRefusals.isAudio(url)) return
+        val is403Audio = status == 403 && LicenceRefusals.isAudio(url)
+        val is5xxStream = LicenceRefusals.isServerStreamFailure(url, status)
+        if (!is403Audio && !is5xxStream) return
         // The page only mirrors a song of an extension, heard from the phone's own player: its
         // licences are not what the user hears. Nor are another device's.
         if (mirroring || remoteActive) return
         licenceRefusedAt = now
-        // Before the song played the moment after which the next one is preloaded: its own licence.
-        licenceRefusedUri = s?.takeIf { it.positionAt(now) < PRELOAD_AFTER_MS }?.item?.uri
-        if (licenceRefusals.record(now)) refusedLicences("403 x$LICENCE_REFUSALS in ${LICENCE_REFUSALS_MS / 1000} s")
+        val rescueItem = s?.item ?: lastTrackState?.item
+        if (is403Audio) {
+            // Before the song played the moment after which the next one is preloaded: its own licence.
+            licenceRefusedUri = s?.takeIf { it.positionAt(now) < PRELOAD_AFTER_MS }?.item?.uri
+            if (licenceRefusals.record(now)) refusedLicences("403 x$LICENCE_REFUSALS in ${LICENCE_REFUSALS_MS / 1000} s", rescueItem)
+        } else if (serverStreamFailures.record(now)) {
+            refusedLicences("HTTP $status x$STREAM_FAILURES in ${STREAM_FAILURES_MS / 1000} s", rescueItem)
+        }
     }
 
     /** Pauses once, tells the user and holds every repair until they play ([licenceRefusedHold]). */
-    private fun refusedLicences(why: String) {
+    private fun refusedLicences(why: String, rescueItem: NowPlaying? = _state.value?.item ?: lastTrackState?.item) {
         if (licenceRefusedHold) return
         licenceRefusedHold = true
         bridge.logger?.invoke("Spotify refuses this account's audio licences ($why): paused, no reload nor replay until the next play")
         _licencesRefused.tryEmit(Unit)
+        _streamBlocked.tryEmit(chainOriginItem ?: rescueItem)
         scope.launch { runCatching { pause() } }
     }
 
@@ -1451,6 +1464,9 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
 
     private val skipChain = TrackChanges.Chain()
     private val commandsExplained = TrackChanges.Commands()
+    @Volatile private var trackActiveAtMs = 0L
+    @Volatile private var trackStartPosMs = 0L
+    @Volatile private var chainOriginItem: NowPlaying? = null
     private val _skipChained = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /**
      * The page moved on by itself through several songs after a few seconds each (it cannot play
@@ -1479,11 +1495,21 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         bridge.logger?.invoke("track change: ${from.name} -> ${to.name} (${cause.text}, left at ${TrackChanges.clock(played)} of ${TrackChanges.clock(from.durationMs)}, $list${if (playbackHeld()) ", playback held" else ""}${if (mirroring) ", mirroring" else ""})")
         // The page only mirrors a song of an extension (heard from the phone's own player): pausing
         // it would not stop what the user hears, and the mirror sends its song again.
-        if (playbackHeld() || mirroring) { skipChain.reset(); return }
-        if (skipChain.record(cause, played, now)) {
+        if (playbackHeld() || mirroring) { skipChain.reset(); chainOriginItem = null; return }
+        val activeMs = if (trackActiveAtMs > 0L) now - trackActiveAtMs else played
+        val playedForChain = TrackChanges.effectivePlayedMs(played, activeMs, trackStartPosMs, from.durationMs, crossfadeArmed)
+        val wasEmpty = skipChain.count == 0
+        if (skipChain.record(cause, playedForChain, now)) {
+            val origin = chainOriginItem ?: from
+            chainOriginItem = null
             bridge.logger?.invoke("skip chain: the page moved on by itself three times in a row after a few seconds each (now on ${to.name}): paused")
             _skipChained.tryEmit(Unit)
+            _streamBlocked.tryEmit(origin)
             scope.launch { runCatching { pause() } }
+        } else if (skipChain.count == 0) {
+            chainOriginItem = null
+        } else if (wasEmpty) {
+            chainOriginItem = from
         }
     }
 
@@ -1626,6 +1652,10 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         if (s?.item?.uri != lastTrackState?.item?.uri) _stalled.value = false
         noteTrackChange(lastTrackState, s, adJustEnded)
         val shown = s?.let { followRepeat(it, repeatBefore) }
+        if (shown?.item?.uri != lastTrackState?.item?.uri && shown?.item != null) {
+            trackActiveAtMs = System.currentTimeMillis()
+            trackStartPosMs = shown.positionMs.coerceAtLeast(0L)
+        }
         lastTrackState = shown
         _state.value = shown
         // A song plays, the user's pause over: nothing left to play on from after a paused ad.
@@ -2627,6 +2657,9 @@ class SpotifyPlayer(private val bridge: Bridge, private val scope: CoroutineScop
         /** Licences refused within [LICENCE_REFUSALS_MS] that stop playback (see [LicenceRefusals]). */
         const val LICENCE_REFUSALS = 3
         const val LICENCE_REFUSALS_MS = 10_000L
+        /** Server 5xx DRM/manifest failures within [STREAM_FAILURES_MS] that trigger fallback rescue. */
+        const val STREAM_FAILURES = 4
+        const val STREAM_FAILURES_MS = 15_000L
         /** Longer than any ad break: the page is stuck in it. */
         const val AD_BREAK_MAX_MS = 4 * 60_000L
         /**

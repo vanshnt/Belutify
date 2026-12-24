@@ -83,4 +83,26 @@ class TrackChangesTest {
     }
 
     @Test fun `clock`() = assertEquals("3:21", TrackChanges.clock(201_500))
+
+    @Test fun `stale position carried across failed track does not hide short skip chain`() {
+        val eff = TrackChanges.effectivePlayedMs(
+            reportedPlayedMs = 23_000L,
+            trackActiveMs = 3_300L,
+            startPosMs = 23_000L,
+            durationMs = 237_000L,
+            crossfading = false,
+        )
+        assertEquals(3_300L, eff)
+    }
+
+    @Test fun `seeking near end still counts as natural end`() {
+        val eff = TrackChanges.effectivePlayedMs(
+            reportedPlayedMs = 198_000L,
+            trackActiveMs = 2_000L,
+            startPosMs = 196_000L,
+            durationMs = 200_000L,
+            crossfading = false,
+        )
+        assertEquals(198_000L, eff)
+    }
 }

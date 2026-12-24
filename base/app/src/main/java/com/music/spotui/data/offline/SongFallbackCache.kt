@@ -113,6 +113,39 @@ object SongFallbackCache {
         scope.launch { runCatching { cache(context) } }
     }
 
+    fun playbackDataSourceFactory(context: Context): DataSource.Factory {
+        val app = context.applicationContext
+        val localFactory = dataSourceFactory(app)
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(UA)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+        return DataSource.Factory {
+            val local = localFactory.createDataSource()
+            val remote = httpFactory.createDataSource()
+            object : DataSource {
+                private var active: DataSource? = null
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                    local.addTransferListener(transferListener)
+                    remote.addTransferListener(transferListener)
+                }
+                override fun open(dataSpec: DataSpec): Long {
+                    val scheme = dataSpec.uri.scheme?.lowercase()
+                    val ds = if (scheme == "http" || scheme == "https") remote else local
+                    active = ds
+                    return ds.open(dataSpec)
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    active?.read(buffer, offset, length) ?: -1
+                override fun getUri(): Uri? = active?.uri
+                override fun getResponseHeaders(): Map<String, List<String>> = active?.responseHeaders.orEmpty()
+                override fun close() {
+                    try { active?.close() } finally { active = null }
+                }
+            }
+        }
+    }
+
     fun dataSourceFactory(context: Context): DataSource.Factory {
         val app = context.applicationContext
         return CacheDataSource.Factory()
@@ -134,6 +167,28 @@ object SongFallbackCache {
         publishCachedIds()
     }
 
+    private fun resolveAudioStream(title: String, artist: String, durationMs: Long): AudioStream? {
+        val hit = YouTubeSource.findSong(title, artist, durationMs)
+            ?: YouTubeSource.findAudio(title, artist, durationMs)
+            ?: return null
+        val info = YouTubeSource.info(hit.url)
+        return pickAudioStream(info.audioStreams, AppStorage.fallbackMaxBitrateKbps())
+    }
+
+    /**
+     * Resolves a playable fallback stream URI for immediate playback (without waiting for full
+     * disk download) when Spotify fails DRM/manifest checks. Call from an IO coroutine.
+     */
+    suspend fun resolveStreamUri(trackId: String, title: String, artist: String, durationMs: Long): Uri? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (trackId.isBlank() || title.isBlank() || DataSaver.effectiveOffline) return@withContext null
+            runCatching {
+                resolveAudioStream(title, artist, durationMs)?.content?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+            }.onFailure {
+                Log.w(TAG, "stream resolve failed for $trackId: ${it.message}")
+            }.getOrNull()
+        }
+
     /**
      * Resolves and caches a low/normal-bitrate fallback stream for [trackId] in the background.
      * Safe to call repeatedly; already-cached or in-flight tracks are skipped.
@@ -154,11 +209,7 @@ object SongFallbackCache {
                     return@launch
                 }
 
-                val hit = YouTubeSource.findSong(title, artist, durationMs)
-                    ?: YouTubeSource.findAudio(title, artist, durationMs)
-                    ?: return@launch
-                val info = YouTubeSource.info(hit.url)
-                val stream = pickAudioStream(info.audioStreams, AppStorage.fallbackMaxBitrateKbps()) ?: return@launch
+                val stream = resolveAudioStream(title, artist, durationMs) ?: return@launch
 
                 val httpFactory = DefaultHttpDataSource.Factory()
                     .setUserAgent(UA)

@@ -55,9 +55,13 @@ internal object SongFallbackDeck {
         private set
     @Volatile var playing: Boolean = false
         private set
+    @Volatile var buffering: Boolean = false
+        private set
     @Volatile var durationMs: Long = 0L
         private set
     @Volatile var startedOffline: Boolean = false
+        private set
+    @Volatile var spotifyDrmBroken: Boolean = false
         private set
     @Volatile var switchingBack: Boolean = false
         private set
@@ -71,6 +75,7 @@ internal object SongFallbackDeck {
     private var stallTrackId = ""
     private var stallJob: Job? = null
     private var reconnectJob: Job? = null
+    private var onDemandJob: Job? = null
     private var switchedBackTrackId = ""
     private var switchedBackAtMs = 0L
     private var rescueInProgress = false
@@ -90,6 +95,7 @@ internal object SongFallbackDeck {
     var onReconnectHandover: (suspend (id: String, posMs: Long) -> Unit)? = null
     var onReconnectQueue: (suspend (onlyNew: Boolean) -> Unit)? = null
     var onSwitchBackComplete: ((app.myspoti.api.PlayerState) -> Unit)? = null
+    var onRescueFailed: (() -> Unit)? = null
 
     private val audioAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -104,7 +110,7 @@ internal object SongFallbackDeck {
         }
         return ExoPlayer.Builder(Graph.app)
             .setAudioAttributes(audioAttrs, handleFocus)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(SongFallbackCache.dataSourceFactory(Graph.app)))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(SongFallbackCache.playbackDataSourceFactory(Graph.app)))
             .build()
             .also { p ->
                 p.addListener(object : Player.Listener {
@@ -116,7 +122,10 @@ internal object SongFallbackDeck {
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (active.value && playbackState == Player.STATE_ENDED) {
+                        if (!active.value) return
+                        buffering = playbackState == Player.STATE_BUFFERING
+                        onStateChanged?.invoke()
+                        if (playbackState == Player.STATE_ENDED) {
                             onEnded?.invoke()
                         }
                     }
@@ -124,6 +133,7 @@ internal object SongFallbackDeck {
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                         Log.w(TAG, "fallback playback error: ${error.message}")
                         if (active.value) {
+                            buffering = false
                             playing = false
                             onStateChanged?.invoke()
                             onEnded?.invoke()
@@ -299,9 +309,10 @@ internal object SongFallbackDeck {
 
     private fun watchReconnect(id: String) {
         reconnectJob?.cancel()
+        if (spotifyDrmBroken) return
         reconnectJob = scope.launch {
             var stableSince = 0L
-            while (isActive && active.value && trackId == id) {
+            while (isActive && active.value && trackId == id && !spotifyDrmBroken) {
                 val stalledNow = runCatching { app.myspoti.host.android.MyspotiRuntime.spotify.player.stalled.value }.getOrDefault(false)
                 if (!DataSaver.effectiveOffline && (startedOffline || !stalledNow)) {
                     if (stableSince == 0L) stableSince = System.currentTimeMillis()
@@ -414,8 +425,91 @@ internal object SongFallbackDeck {
         }
     }
 
-    fun playOffline(song: SongsModel, songs: List<SongsModel>?, posMs: Long = 0L) {
+    /**
+     * Immediately takes over playback when Spotify refuses/500s audio licences or manifests or
+     * skips songs in a chain. Plays from local cache if available, otherwise streams directly
+     * via [SongFallbackCache.resolveStreamUri] while caching in the background.
+     */
+    fun rescueOnDemand(id: String, title: String, artist: String, durMs: Long, posMs: Long = 0L, drmBroken: Boolean = true) {
+        if (id.isBlank()) return
+        onDemandJob?.cancel()
         cancelWatches()
+        switchedBackTrackId = ""
+        val api = app.myspoti.host.android.MyspotiRuntime.spotify
+        runCatching { api.player.cancelRecovery() }
+        if (SongFallbackCache.hasPlayable(id)) {
+            val p = ensurePlayer(handleFocus = true)
+            p.volume = 1f
+            p.setMediaItem(MediaItem.fromUri(mediaUriFor(id)), posMs.coerceAtLeast(0L))
+            p.prepare()
+            p.playWhenReady = true
+            scope.launch {
+                runCatching { api.player.setLocalMute(true) }
+                runCatching { api.player.pause() }
+            }
+            active.value = true
+            startedOffline = false
+            spotifyDrmBroken = drmBroken
+            trackId = id
+            playing = true
+            buffering = p.playbackState == Player.STATE_BUFFERING
+            durationMs = durMs.coerceAtLeast(0L)
+            onStateChanged?.invoke()
+            if (!drmBroken) watchReconnect(id)
+            return
+        }
+        exo?.stop()
+        active.value = true
+        startedOffline = false
+        spotifyDrmBroken = drmBroken
+        trackId = id
+        playing = true
+        buffering = true
+        durationMs = durMs.coerceAtLeast(0L)
+        onStateChanged?.invoke()
+        onDemandJob = scope.launch {
+            runCatching { api.player.setLocalMute(true) }
+            runCatching { api.player.pause() }
+            val streamUri = SongFallbackCache.resolveStreamUri(id, title, artist, durMs)
+            if (!isActive || !active.value || trackId != id) return@launch
+            if (streamUri == null) {
+                Log.w(TAG, "on-demand stream fallback could not resolve $id ($title)")
+                buffering = false
+                playing = false
+                active.value = false
+                spotifyDrmBroken = false
+                runCatching { api.player.setLocalMute(false) }
+                onStateChanged?.invoke()
+                onRescueFailed?.invoke()
+                return@launch
+            }
+            val p = ensurePlayer(handleFocus = true)
+            p.volume = 1f
+            p.setMediaItem(MediaItem.fromUri(streamUri), posMs.coerceAtLeast(0L))
+            p.prepare()
+            p.playWhenReady = true
+            buffering = p.playbackState == Player.STATE_BUFFERING
+            onStateChanged?.invoke()
+            SongFallbackCache.cacheInBackground(id, title, artist, durMs)
+            if (!drmBroken) watchReconnect(id)
+        }
+    }
+
+    fun playStreamFallback(song: SongsModel, posMs: Long = 0L, drmBroken: Boolean = true) {
+        rescueOnDemand(
+            id = song.spotifyTrackId,
+            title = song.title,
+            artist = song.singer,
+            durMs = song.durationMs.toLong(),
+            posMs = posMs,
+            drmBroken = drmBroken,
+        )
+    }
+
+    fun playOffline(song: SongsModel, songs: List<SongsModel>?, posMs: Long = 0L) {
+        onDemandJob?.cancel()
+        cancelWatches()
+        spotifyDrmBroken = false
         switchedBackTrackId = ""
         runCatching { app.myspoti.host.android.MyspotiRuntime.spotify.player.cancelRecovery() }
         val id = song.spotifyTrackId
@@ -432,6 +526,7 @@ internal object SongFallbackDeck {
         startedOffline = true
         trackId = id
         playing = true
+        buffering = p.playbackState == Player.STATE_BUFFERING
         durationMs = song.durationMs.toLong().coerceAtLeast(0L)
         onStateChanged?.invoke()
         watchReconnect(id)
@@ -492,12 +587,15 @@ internal object SongFallbackDeck {
     }
 
     fun stop(unmuteSpotify: Boolean = true) {
+        onDemandJob?.cancel(); onDemandJob = null
         cancelWatches()
         exo?.stop()
         active.value = false
         startedOffline = false
+        spotifyDrmBroken = false
         switchingBack = false
         playing = false
+        buffering = false
         trackId = ""
         offlineSongs = emptyList()
         offlineIndex = -1

@@ -22,5 +22,9 @@ internal class LicenceRefusals(private val limit: Int = 3, private val windowMs:
     companion object {
         /** A song's licence, not the Widevine certificate (both are under `widevine-license`). */
         fun isAudio(url: String): Boolean = "widevine-license" in url && "/audio/license" in url
+
+        /** True when a playback asset request failed due to server error (`>= 500`) on audio licence or manifest. */
+        fun isServerStreamFailure(url: String, status: Int): Boolean =
+            status >= 500 && (isAudio(url) || "/manifests/" in url)
     }
 }

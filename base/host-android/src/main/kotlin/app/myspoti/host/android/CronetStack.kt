@@ -69,10 +69,11 @@ internal object CronetStack {
         url: String,
         method: String,
         headers: Headers,
-        sent: String?,
-        done: (code: Int, headers: List<Pair<String, String>>, text: String, protocol: String, error: String?) -> Unit,
+        sentBytes: ByteArray?,
+        isBinaryBody: Boolean = false,
+        done: (code: Int, headers: List<Pair<String, String>>, rawBytes: ByteArray, protocol: String, error: String?) -> Unit,
     ) {
-        val cronet = engine ?: return done(0, emptyList(), "", "", "Cronet $status")
+        val cronet = engine ?: return done(0, emptyList(), ByteArray(0), "", "Cronet $status")
         val out = ByteArrayOutputStream()
         val callback = object : UrlRequest.Callback() {
             override fun onRedirectReceived(request: UrlRequest, info: UrlResponseInfo, newLocationUrl: String) = request.followRedirect()
@@ -89,22 +90,24 @@ internal object CronetStack {
             }
 
             override fun onSucceeded(request: UrlRequest, info: UrlResponseInfo) =
-                done(info.httpStatusCode, info.allHeadersAsList.map { it.key to it.value }, out.toString(Charsets.UTF_8.name()), info.negotiatedProtocol, null)
+                done(info.httpStatusCode, info.allHeadersAsList.map { it.key to it.value }, out.toByteArray(), info.negotiatedProtocol, null)
 
             override fun onFailed(request: UrlRequest, info: UrlResponseInfo?, error: CronetException) =
-                done(0, emptyList(), "", "", error.message ?: "failed")
+                done(0, emptyList(), ByteArray(0), "", error.message ?: "failed")
 
-            override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) = done(0, emptyList(), "", "", "canceled")
+            override fun onCanceled(request: UrlRequest, info: UrlResponseInfo?) = done(0, emptyList(), ByteArray(0), "", "canceled")
         }
         runCatching {
             val builder = cronet.newUrlRequestBuilder(url, callback, executor).setHttpMethod(method)
             headers.forEach { (name, value) -> if (!name.equals("Accept-Encoding", true)) builder.addHeader(name, value) }
             if (method != "GET" && method != "HEAD") {
-                // Cronet refuses a body without a type: the one a browser's fetch gives a string body.
-                if (headers["Content-Type"] == null) builder.addHeader("Content-Type", "text/plain;charset=UTF-8")
-                builder.setUploadDataProvider(UploadDataProviders.create((sent ?: "").toByteArray()), executor)
+                // Cronet refuses a body without a type: binary bodies default to octet-stream, strings to text/plain.
+                if (headers["Content-Type"] == null) {
+                    builder.addHeader("Content-Type", if (isBinaryBody) "application/octet-stream" else "text/plain;charset=UTF-8")
+                }
+                builder.setUploadDataProvider(UploadDataProviders.create(sentBytes ?: ByteArray(0)), executor)
             }
             builder.build().start()
-        }.onFailure { done(0, emptyList(), "", "", it.message ?: "not sent") }
+        }.onFailure { done(0, emptyList(), ByteArray(0), "", it.message ?: "not sent") }
     }
 }

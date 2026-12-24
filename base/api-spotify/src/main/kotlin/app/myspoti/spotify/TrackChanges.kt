@@ -49,12 +49,35 @@ internal object TrackChanges {
     fun clock(ms: Long): String = "%d:%02d".format(ms / 60_000, ms / 1000 % 60)
 
     /**
+     * When Spotify moves on after carrying over a non-zero `positionAsOfTimestamp` from the
+     * previous song (so [reportedPlayedMs] looks like e.g. 0:23 even though the song was only active
+     * for 3 s without progressing), returns the bounded wall-clock elapsed time for [Chain] checks.
+     */
+    fun effectivePlayedMs(
+        reportedPlayedMs: Long,
+        trackActiveMs: Long,
+        startPosMs: Long,
+        durationMs: Long,
+        crossfading: Boolean,
+        shortMs: Long = DEFAULT_SHORT_MS,
+    ): Long {
+        if (reportedPlayedMs <= shortMs || crossfading) return reportedPlayedMs
+        if (durationMs > 0 && durationMs - reportedPlayedMs <= ENDED_TAIL_MS) return reportedPlayedMs
+        val progressedMs = (reportedPlayedMs - startPosMs).coerceAtLeast(0L)
+        return if (trackActiveMs in 0..shortMs && progressedMs <= shortMs) minOf(reportedPlayedMs, trackActiveMs) else reportedPlayedMs
+    }
+
+    const val DEFAULT_SHORT_MS = 10_000L
+
+    /**
      * Songs the page moved on from by itself after only a few seconds, in a row: it is skipping
      * through songs it cannot play (licences refused, a market, a stream that fails), each
      * reported as a skip by the users. [record] says when it is time to stop it.
      */
-    class Chain(private val limit: Int = 3, private val windowMs: Long = 30_000, private val shortMs: Long = 10_000) {
+    class Chain(private val limit: Int = 3, private val windowMs: Long = 30_000, private val shortMs: Long = DEFAULT_SHORT_MS) {
         private val times = ArrayDeque<Long>()
+
+        val count: Int get() = times.size
 
         /** A change of [cause] after [playedMs] of the old song at [now]; true when the chain reached [limit]. */
         fun record(cause: Cause, playedMs: Long, now: Long): Boolean {

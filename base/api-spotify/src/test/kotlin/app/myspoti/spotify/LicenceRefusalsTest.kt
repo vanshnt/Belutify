@@ -28,4 +28,11 @@ class LicenceRefusalsTest {
         assertTrue(LicenceRefusals.isAudio("https://gew4-spclient.spotify.com/widevine-license/v1/audio/license"))
         assertFalse(LicenceRefusals.isAudio("https://gew4-spclient.spotify.com/widevine-license/v1/application/certificate"))
     }
+
+    @Test fun `500 failures on audio licence or manifest trigger server failure detection`() {
+        assertTrue(LicenceRefusals.isServerStreamFailure("https://gae2-spclient.spotify.com/widevine-license/v1/audio/license", 500))
+        assertTrue(LicenceRefusals.isServerStreamFailure("https://gae2-spclient.spotify.com/manifests/v9/json/sources/abc/options/supports_drm", 500))
+        assertFalse(LicenceRefusals.isServerStreamFailure("https://gae2-spclient.spotify.com/manifests/v9/json/sources/abc/options/supports_drm", 200))
+        assertFalse(LicenceRefusals.isServerStreamFailure("https://gae2-spclient.spotify.com/widevine-license/v1/application-certificate", 500))
+    }
 }

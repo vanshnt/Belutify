@@ -85,10 +85,14 @@ class Bridge(private val host: BridgeHost, scope: CoroutineScope) {
 
     private fun licenceNote(msg: JsonObject) {
         val url = (msg["url"] as? JsonPrimitive)?.contentOrNull ?: return
-        if ("widevine-license" !in url) return
-        app.myspoti.spotify.report.Refusal402.licence((msg["status"] as? JsonPrimitive)?.intOrNull ?: 0)
-        // The player reads them too: refusals in a row stop playback (see SpotifyPlayer.onLicence).
-        _events.tryEmit("licence" to msg)
+        val status = (msg["status"] as? JsonPrimitive)?.intOrNull ?: 0
+        if ("widevine-license" in url) {
+            app.myspoti.spotify.report.Refusal402.licence(status)
+            // The player reads them too: refusals/5xx in a row stop playback (see SpotifyPlayer.onLicence).
+            _events.tryEmit("licence" to msg)
+        } else if (status >= 400 && ("/manifests/" in url || "/storage-resolve/" in url)) {
+            _events.tryEmit("licence" to msg)
+        }
     }
 
     private fun handle(raw: String) {

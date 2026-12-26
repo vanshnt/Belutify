@@ -64,11 +64,10 @@ internal object FluidArtworkProcessor {
         val temp = IntArray(outSize * outSize)
         working.getPixels(pixels, 0, outSize, 0, 0, outSize, outSize)
 
-        // Heavy multi-pass blur reduces sharp artwork details into broad, creamy colour regions
-        // before GPU domain warping so no crisp contours or ribbons ever fold into hard edges.
-        boxBlurPass(pixels, temp, outSize, outSize, radius = 16)
-        boxBlurPass(pixels, temp, outSize, outSize, radius = 20)
-        boxBlurPass(pixels, temp, outSize, outSize, radius = 24)
+        // Gentle 2-pass blur softens crisp details into creamy colour zones while keeping distinct
+        // hues (e.g. crimson vs cobalt) well separated instead of averaging the cover into mud.
+        boxBlurPass(pixels, temp, outSize, outSize, radius = 5)
+        boxBlurPass(pixels, temp, outSize, outSize, radius = 7)
 
         working.setPixels(pixels, 0, outSize, 0, 0, outSize, outSize)
         return working

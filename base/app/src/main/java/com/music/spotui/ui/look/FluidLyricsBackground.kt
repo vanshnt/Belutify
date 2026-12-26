@@ -137,11 +137,9 @@ private const val FLUID_LYRICS_AGSL = """
 
     float fbm(float2 p) {
         float v = 0.0;
-        v += 0.56 * valueNoise(p);
-        p = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80) * 1.65 + float2(19.7, 37.3);
-        v += 0.30 * valueNoise(p);
-        p = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80) * 1.65 + float2(19.7, 37.3);
-        v += 0.14 * valueNoise(p);
+        v += 0.65 * valueNoise(p);
+        p = float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80) * 1.55 + float2(19.7, 37.3);
+        v += 0.35 * valueNoise(p);
         return v;
     }
 
@@ -150,66 +148,65 @@ private const val FLUID_LYRICS_AGSL = """
         float2 centered = (fragCoord - 0.5 * uResolution) / minDim;
 
         float t = uTime;
-        // Slow continuous global rotation + low-frequency non-folding fluid advection.
-        float rotAngle = t * 0.075;
+        // Slow organic drift with broad sinusoidal + 2-octave FBM displacement (never folding).
+        float rotAngle = t * 0.08;
         float ca = cos(rotAngle);
         float sa = sin(rotAngle);
-        float2 pScaled = centered * 0.48;
+        float2 pScaled = centered * 0.52;
         float2 p = float2(pScaled.x * ca - pScaled.y * sa, pScaled.x * sa + pScaled.y * ca);
 
         float2 q = float2(
-            fbm(p + float2(t * 0.11, -t * 0.08)),
-            fbm(p + float2(5.2 - t * 0.09, 1.3 + t * 0.12))
-        );
-        float2 r = float2(
-            fbm(p + 0.58 * (q - 0.5) + float2(1.7 + t * 0.12, 9.2 - t * 0.08)),
-            fbm(p + 0.58 * (q - 0.5) + float2(8.3 - t * 0.10, 2.8 + t * 0.11))
+            fbm(p + float2(t * 0.14, -t * 0.10)),
+            fbm(p + float2(4.7 - t * 0.11, 2.1 + t * 0.13))
         );
 
-        float swirl = (q.x - q.y) * 0.34 + 0.10 * sin(t * 0.16);
+        float swirl = (q.x - q.y) * 0.42 + 0.12 * sin(t * 0.18);
         float sc = cos(swirl);
         float ss = sin(swirl);
-        float zoom = 0.62 - 0.02 * uPulse;
+        float zoom = 0.68 - 0.025 * uPulse;
         float2 baseCentered = centered * zoom;
         float2 rotatedBase = float2(baseCentered.x * sc - baseCentered.y * ss, baseCentered.x * ss + baseCentered.y * sc);
-        float2 warped = rotatedBase + 0.22 * (r - 0.5);
-        float2 uv = warped + 0.5;
-        float2 blurStep = float2(0.085, 0.085);
-
-        // Wide 5-tap Gaussian neighborhood sample melts any remaining cover gradients into pure haze.
-        half3 currRgb = (
-            uTexCurr.eval(uv * uCurrSize).rgb * 0.32 +
-            uTexCurr.eval((uv + float2(blurStep.x, 0.0)) * uCurrSize).rgb * 0.17 +
-            uTexCurr.eval((uv - float2(blurStep.x, 0.0)) * uCurrSize).rgb * 0.17 +
-            uTexCurr.eval((uv + float2(0.0, blurStep.y)) * uCurrSize).rgb * 0.17 +
-            uTexCurr.eval((uv - float2(0.0, blurStep.y)) * uCurrSize).rgb * 0.17
+        float2 flow = float2(
+            sin(centered.y * 2.2 + t * 0.24) * 0.08,
+            cos(centered.x * 2.0 - t * 0.19) * 0.08
         );
+        float2 uv = rotatedBase + 0.28 * (q - 0.5) + flow + 0.5;
+        float2 blurStep = float2(0.028, 0.028);
+
+        // Gentle 4-tap soft sample smooths micro-banding while keeping rich colour pockets intact.
+        half3 currRgb = (
+            uTexCurr.eval((uv + float2(blurStep.x, blurStep.y)) * uCurrSize).rgb +
+            uTexCurr.eval((uv + float2(-blurStep.x, blurStep.y)) * uCurrSize).rgb +
+            uTexCurr.eval((uv + float2(blurStep.x, -blurStep.y)) * uCurrSize).rgb +
+            uTexCurr.eval((uv + float2(-blurStep.x, -blurStep.y)) * uCurrSize).rgb
+        ) * 0.25;
 
         half3 rgb = currRgb;
         if (uCrossfade < 0.999) {
             half3 prevRgb = (
-                uTexPrev.eval(uv * uPrevSize).rgb * 0.32 +
-                uTexPrev.eval((uv + float2(blurStep.x, 0.0)) * uPrevSize).rgb * 0.17 +
-                uTexPrev.eval((uv - float2(blurStep.x, 0.0)) * uPrevSize).rgb * 0.17 +
-                uTexPrev.eval((uv + float2(0.0, blurStep.y)) * uPrevSize).rgb * 0.17 +
-                uTexPrev.eval((uv - float2(0.0, blurStep.y)) * uPrevSize).rgb * 0.17
-            );
+                uTexPrev.eval((uv + float2(blurStep.x, blurStep.y)) * uPrevSize).rgb +
+                uTexPrev.eval((uv + float2(-blurStep.x, blurStep.y)) * uPrevSize).rgb +
+                uTexPrev.eval((uv + float2(blurStep.x, -blurStep.y)) * uPrevSize).rgb +
+                uTexPrev.eval((uv + float2(-blurStep.x, -blurStep.y)) * uPrevSize).rgb
+            ) * 0.25;
             rgb = mix(prevRgb, currRgb, uCrossfade);
         }
 
-        // Vivid colour vibrancy + balanced midtone glow matching Spicy Lyrics without washing text contrast.
-        float3 linearCol = float3(rgb);
+        // Rich saturated colour regions matching Spicy Lyrics, with adaptive bright-cover protection.
+        float3 linearCol = clamp(float3(rgb), float3(0.0), float3(1.0));
         float luma = dot(linearCol, float3(0.2126, 0.7152, 0.0722));
-        linearCol = mix(float3(luma), linearCol, 1.64);
-        linearCol = max(linearCol, float3(0.001));
-        linearCol = pow(linearCol, float3(0.92));
-        // Soft highlight cap keeps pure-white covers legible while darker tones glow clearly.
-        linearCol = linearCol / (1.0 + 0.42 * linearCol);
+        linearCol = mix(float3(luma), linearCol, 1.72);
+        linearCol = clamp(linearCol, float3(0.001), float3(1.0));
+        linearCol = pow(linearCol, float3(1.08)) * 1.18;
+
+        // Only tame very bright artwork so white lyrics remain crisp while dark vibrant covers glow.
+        float outLuma = dot(linearCol, float3(0.2126, 0.7152, 0.0722));
+        float safeCap = min(1.0, 0.56 / max(outLuma, 0.001));
+        linearCol *= mix(1.0, safeCap, 0.72);
 
         float distSq = dot(centered, centered);
-        float vignette = clamp(1.0 - 0.30 * distSq, 0.56, 1.0);
-        float verticalVignette = mix(0.92, 0.74, fragCoord.y / max(uResolution.y, 1.0));
-        float3 outRgb = linearCol * vignette * verticalVignette;
+        float vignette = clamp(1.0 - 0.28 * distSq, 0.62, 1.0);
+        float3 outRgb = clamp(linearCol * vignette, float3(0.0), float3(1.0));
 
         return half4(half3(outRgb), 1.0) * half(uAlpha);
     }
@@ -453,9 +450,9 @@ private fun AgslFluidCanvas(
             .fillMaxSize()
             .clipToBounds()
             .graphicsLayer {
-                scaleX = 1.16f
-                scaleY = 1.16f
-                renderEffect = BlurEffect(90f, 90f, TileMode.Mirror)
+                scaleX = 1.08f
+                scaleY = 1.08f
+                renderEffect = BlurEffect(28f, 28f, TileMode.Mirror)
             },
     ) {
         tick()

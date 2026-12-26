@@ -15,6 +15,8 @@ package com.music.spotui.ui.immersive.lyrics
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material.icons.rounded.Abc
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import com.music.spotui.ui.components.secondaryClick
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
@@ -155,7 +157,11 @@ import com.music.spotui.ui.components.shareLyricLines
  * list keeps clear of whatever the player draws over it.
  */
 @Composable
-fun ImmersiveLyricsPanel(modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues()) {
+fun ImmersiveLyricsPanel(
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(),
+    fullscreen: Boolean = false,
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val vm: LyricsViewModel = viewModel()
     val song = Graph.currentSongState
@@ -179,7 +185,7 @@ fun ImmersiveLyricsPanel(modifier: Modifier = Modifier, contentPadding: PaddingV
     if (!hold) heldKey[0] = liveKey
     val trackKey = if (hold) heldKey[0] else liveKey
     DisposableEffect(hold, blend) {
-        lyricsPosition = if (hold && blend != null) ({ blend.positionMs().coerceAtLeast(0L) }) else ({ SongPlayer.getCurrentPosition().coerceAtLeast(0L) })
+        lyricsPosition = if (hold) ({ blend.positionMs().coerceAtLeast(0L) }) else ({ SongPlayer.getCurrentPosition().coerceAtLeast(0L) })
         onDispose { lyricsPosition = { SongPlayer.getCurrentPosition().coerceAtLeast(0L) } }
     }
     val selecting by vm.selecting.collectAsState()
@@ -212,10 +218,8 @@ fun ImmersiveLyricsPanel(modifier: Modifier = Modifier, contentPadding: PaddingV
                         current.lyrics, trackKey, Modifier.fillMaxSize(), contentPadding, vm,
                         translations = current.translations.takeIf { current.showTranslation },
                         romanizing = LyricsRomanizationPref.on && current.lyrics.hasRomanization,
+                        fullscreen = fullscreen,
                     )
-                    // The romanization, when the lyrics have one, then the Classic screen's translation,
-                    // with its language setting and its service: the lyrics are only sent when it is
-                    // tapped. Not offered for a song already in that language.
                     val target = com.music.spotui.ui.components.readerLanguage()
                     val canRomanize = current.lyrics.hasRomanization
                     val canTranslate = !LyricsViewModel.sameLanguage(current.sourceLanguage, target)
@@ -437,6 +441,7 @@ private fun LyricsList(
     translations: List<String>? = null,
     /** Shows the lines' romanization under them. */
     romanizing: Boolean = false,
+    fullscreen: Boolean = false,
 ) {
     // Lines picked to share (see ImmersiveLyricsPanel): taps select, the follow waits.
     val selecting by vm.selecting.collectAsState()
@@ -608,6 +613,7 @@ private fun LyricsList(
                 browsing = browsing || selecting,
                 blurOk = blurOk,
                 glowing = blurOk,
+                fullscreen = fullscreen,
                 clock = clock,
                 noteMeasurer = noteMeasurer,
                 translation = translations?.getOrNull(row.sourceIndex)?.trim()?.takeIf { it.isNotEmpty() && !it.equals(row.text.trim(), ignoreCase = true) },
@@ -657,6 +663,7 @@ private fun PanelRow(
     browsing: Boolean,
     blurOk: Boolean,
     glowing: Boolean,
+    fullscreen: Boolean,
     clock: MutableLongState,
     noteMeasurer: TextMeasurer,
     /** The line in the reader's language, shown small under it; null when there is none. */
@@ -706,6 +713,8 @@ private fun PanelRow(
             isActive || selected -> 1f
             // Reading by hand is not following along: the stack flattens to one brightness.
             browsing -> BROWSING_ALPHA
+            // Previously sung lines recede more subtly than upcoming lines ahead of the active line.
+            offset < 0 -> PAST_LINE_FALLOFF_ALPHA[step]
             else -> LINE_FALLOFF_ALPHA[step]
         },
         animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
@@ -717,10 +726,11 @@ private fun PanelRow(
         return
     }
 
-    val style = if (synced) {
-        Immersive.Lyric
-    } else {
-        Immersive.Lyric.copy(fontSize = 26.sp, lineHeight = 33.sp)
+    val style = when {
+        fullscreen && synced -> Immersive.Lyric.copy(fontSize = 32.sp, lineHeight = 40.sp)
+        fullscreen -> Immersive.Lyric.copy(fontSize = 28.sp, lineHeight = 36.sp)
+        synced -> Immersive.Lyric
+        else -> Immersive.Lyric.copy(fontSize = 26.sp, lineHeight = 33.sp)
     }
     val lane = endLane(row, duet)
     val lineStyle = remember(style, row.text, lane) { voiceStyle(style, row.text, lane) }
@@ -898,6 +908,9 @@ private val TRANSLATION_STYLE = Immersive.Lyric.copy(fontSize = 18.sp, lineHeigh
 
 /** A romanized line: a translation's size, in italics as a transliteration is set, so the two never read alike. */
 private val ROMANIZATION_STYLE = TRANSLATION_STYLE.copy(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)
+
+/** Past lines fade out more gently/further than upcoming lines so future lines stay scannable. */
+private val PAST_LINE_FALLOFF_ALPHA = floatArrayOf(1f, 0.56f, 0.42f, 0.30f, 0.22f)
 
 /** The backing vocals: a little smaller than a translation, and drawn dimmer still (see [PanelBackground]). */
 private val BACKGROUND_STYLE = Immersive.Lyric.copy(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
@@ -1097,14 +1110,28 @@ private fun PanelVoice(
         // line's unsung words sit at until then.
         val lit by animateFloatAsState(
             targetValue = if (!synced || sung || isActive) 1f else UNSUNG_ALPHA,
+            animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
             label = "lyricLit",
         )
-        Text(
-            text = row.text,
-            style = style,
-            color = color.copy(alpha = lit),
-            modifier = modifier.padding(room),
-        )
+        Box(modifier) {
+            if (isActive && !browsing && glowAlpha > 0.01f) {
+                Text(
+                    text = row.text,
+                    style = style,
+                    color = color.copy(alpha = glowAlpha * 0.32f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .blur(6.dp, BlurredEdgeTreatment.Unbounded)
+                        .padding(room),
+                )
+            }
+            Text(
+                text = row.text,
+                style = style,
+                color = color.copy(alpha = lit),
+                modifier = Modifier.fillMaxWidth().padding(room),
+            )
+        }
     }
 }
 

@@ -316,6 +316,12 @@ fun SettingsScreen(navController: NavController) {
                 checked = com.music.spotui.data.preferences.LyricsKeepAwakePref.on,
                 onChecked = { com.music.spotui.data.preferences.LyricsKeepAwakePref.set(ctx, it) },
             )
+            OptionRow(
+                label = stringResource(R.string.settings_lyrics_art_backdrop_title),
+                detail = stringResource(R.string.settings_lyrics_art_backdrop_detail),
+                checked = com.music.spotui.data.preferences.LyricsArtBackdropPref.on,
+                onChecked = { com.music.spotui.data.preferences.LyricsArtBackdropPref.set(ctx, it) },
+            )
             // The song in Latin letters under its lines, when the lyrics carry one (as in the lyrics' menu).
             OptionRow(
                 label = stringResource(R.string.lyrics_romanization),

@@ -22,4 +22,6 @@
     <string name="immersive_player_volume_up">Volume up</string>
     <string name="immersive_player_ad">Advertisement</string>
     <string name="immersive_player_added_to_liked">Added to Liked Songs</string>
+    <string name="immersive_lyrics_fullscreen_enter">Enter full-screen lyrics</string>
+    <string name="immersive_lyrics_fullscreen_exit">Show player controls</string>
 </resources>

@@ -386,6 +386,21 @@ object LyricsKeepAwakePref {
 }
 
 /**
+ * "Blurred artwork backdrop" behind Immersive lyrics: softens and darkens the cover behind the
+ * words to keep them legible on any artwork. On by default; read as state by the player backdrop.
+ */
+object LyricsArtBackdropPref {
+    private const val KEY = "lyrics_art_backdrop"
+    var on by androidx.compose.runtime.mutableStateOf(prefs(com.music.spotui.di.Graph.app).getBoolean(KEY, true))
+        private set
+
+    fun set(c: Context, value: Boolean) {
+        on = value
+        prefs(c).edit().putBoolean(KEY, value).apply()
+    }
+}
+
+/**
  * "Picture-in-picture" (Settings > Display, both looks): leaving the app while a song plays opens
  * a small window with its cover, the line being sung and previous, play/pause and next buttons
  * ([com.music.spotui.ui.components.SongPip]). Off by default: asked for on Discord, and "keep it

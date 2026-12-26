@@ -165,12 +165,21 @@ data class SweptLine(
      * It rises over its own length, so a quick word's small lift is also a
      * quick one, and settles back over [RISE_MS] from its end.
      */
-    fun wordLift(index: Int, positionMs: Long): Float {
+    /**
+     * Smooth 0..1 envelope over a word's active duration: eases in across the word
+     * and eases back out over [RISE_MS] after [LyricWord.endMs].
+     */
+    fun wordEmphasis(index: Int, positionMs: Long): Float {
         val word = words.getOrNull(index) ?: return 0f
         val riseMs = (word.endMs - word.startMs).toFloat().coerceIn(RISE_MIN_MS, RISE_MS)
         val rising = ((positionMs - word.startMs) / riseMs).coerceIn(0f, 1f)
         val falling = (1f - (positionMs - word.endMs) / RISE_MS).coerceIn(0f, 1f)
-        return liftHeight(word) * smooth(minOf(rising, falling))
+        return smooth(minOf(rising, falling))
+    }
+
+    fun wordLift(index: Int, positionMs: Long): Float {
+        val word = words.getOrNull(index) ?: return 0f
+        return liftHeight(word) * wordEmphasis(index, positionMs)
     }
 
     /** Whether anything actually told us when the singing stops, rather than only when it starts. */

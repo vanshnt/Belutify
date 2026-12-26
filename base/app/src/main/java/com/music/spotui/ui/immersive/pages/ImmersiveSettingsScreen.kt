@@ -481,6 +481,14 @@ private fun LyricsPage(open: (SettingsPage) -> Unit, back: () -> Unit) {
                     detail = stringResource(R.string.settings_lyrics_keep_awake_detail),
                 )
             }
+            row {
+                ImmersiveSwitchRow(
+                    stringResource(R.string.settings_lyrics_art_backdrop_title),
+                    checked = com.music.spotui.data.preferences.LyricsArtBackdropPref.on,
+                    onChecked = { com.music.spotui.data.preferences.LyricsArtBackdropPref.set(ctx, it) },
+                    detail = stringResource(R.string.settings_lyrics_art_backdrop_detail),
+                )
+            }
             // The song in Latin letters under its lines, when the lyrics carry one (as in the lyrics' menu).
             row {
                 ImmersiveSwitchRow(

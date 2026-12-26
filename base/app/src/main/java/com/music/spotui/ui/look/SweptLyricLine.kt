@@ -119,6 +119,12 @@ private val WIPE_FEATHER = 30.dp
  */
 private val WORD_RISE = 2.dp
 
+/** Subtle scale lift applied to an active word (and softly to held notes). */
+private const val ACTIVE_WORD_SCALE_BOOST = 0.032f
+
+/** Soft bloom fraction behind ordinary currently-sung words; carried notes still reach 1.0. */
+private const val SOFT_WORD_GLOW_SHARE = 0.34f
+
 /**
  * How much further up a row is opened when it holds a word being animated
  * letter by letter, in multiples of [WORD_RISE]: a letter that swells has to be
@@ -245,20 +251,11 @@ fun SweptLyricLine(
     // one-line strip above the scrubber, where there is no glow to make room
     // for and nothing paying the space back, it just left the line sitting in
     // a pocket of air with the chevron pushed off it.
+    val allowMotion = rise && !rememberReduceMotion()
     val room = if (glowRoom > 0.dp) Modifier.padding(glowRoom) else Modifier
 
-    // Sits outside [room] and outside the sweep, so what it moves is the
-    // finished picture of the word — dim tail, lit head and all — rather than
-    // one copy sliding out from under another. Carried by both copies from the
-    // same arithmetic, which is what keeps them on top of each other.
-    //
-    // Off for the one-line strip above the scrubber ([rise] = false). The lift
-    // belongs to a page of lyrics, where a word rising out of the line it sits
-    // in is the thing being read; on a single line pinned between the credits
-    // and the slider it has nothing to rise away from and reads as the strip
-    // itself twitching.
     val riseAgainst: (Modifier) -> Modifier = { inner ->
-        if (!rise) {
+        if (!allowMotion) {
             inner
         } else {
             Modifier
@@ -311,7 +308,7 @@ fun SweptLyricLine(
             onTextLayout = { layout = it },
             modifier = riseAgainst(room),
         )
-        if (glowAlpha > 0.01f) {
+        if (glowAlpha > 0.01f && allowMotion) {
             Text(
                 text = line.text,
                 style = style,
@@ -393,9 +390,51 @@ private fun ContentDrawScope.glowGrown(
     peak: Float,
     growth: CharGrowth,
 ) {
-    if (!line.isGrowing(positionMs)) return
+    if (positionMs < line.animatesFromMs || positionMs > line.animatesUntilMs) return
     val em = layout.layoutInput.style.fontSize.toPx()
     val length = layout.layoutInput.text.length
+
+    // Soft halo behind ordinary active words while they are sung.
+    for (index in line.words.indices) {
+        if (line.growingAt(index)?.let { positionMs in it.startMs..it.restsAtMs } == true) continue
+        val emphasis = line.wordEmphasis(index, positionMs)
+        val softBloom = SOFT_WORD_GLOW_SHARE * emphasis
+        if (softBloom <= 0.01f) continue
+        val span = line.wordSpans[index]
+        val lift = line.wordLift(index, positionMs)
+        val wordScale = 1f + ACTIVE_WORD_SCALE_BOOST * emphasis
+        for (visualLine in 0 until layout.lineCount) {
+            val lineStart = layout.getLineStart(visualLine)
+            val lineEnd = layout.getLineEnd(visualLine, visibleEnd = true)
+            val start = maxOf(span.first, lineStart)
+            val end = minOf(span.last + 1, lineEnd)
+            if (start >= end) continue
+            val from = layout.xOn(start, visualLine, inset)
+            val to = layout.xOn(end, visualLine, inset)
+            if (to <= from) continue
+            val rowTop = layout.getLineTop(visualLine) + inset
+            val bottom = layout.getLineBottom(visualLine) + inset
+            val overhang = (to - from) * (wordScale - 1f) / 2f
+            clipRect(
+                left = from - overhang,
+                top = rowTop - peak * GROW_HEADROOM,
+                right = to + overhang,
+                bottom = bottom,
+            ) {
+                translate(top = -lift * peak) {
+                    scale(wordScale, wordScale, Offset((from + to) / 2f, (rowTop + bottom) / 2f)) {
+                        this@glowGrown.drawContent()
+                    }
+                }
+                drawRect(
+                    color = Color.White.copy(alpha = softBloom),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        }
+    }
+
+    if (!line.isGrowing(positionMs)) return
     for (word in line.growingWords) {
         if (positionMs < word.startMs || positionMs > word.restsAtMs) continue
         val span = line.wordSpans[word.index]
@@ -490,9 +529,10 @@ private fun ContentDrawScope.riseWith(
             // cheaper single slice takes over without a step.
             val held = line.growingAt(index)?.takeIf { positionMs in it.startMs..it.restsAtMs }
             val lift = line.wordLift(index, positionMs)
+            val emphasis = line.wordEmphasis(index, positionMs)
             // A word with nothing happening to it is left to the flat run,
             // which is the whole of the line for all but a syllable of it.
-            if (held == null && lift <= 0.01f) continue
+            if (held == null && lift <= 0.01f && emphasis <= 0.01f) continue
             val from = layout.xOn(start, visualLine, inset)
             val to = layout.xOn(end, visualLine, inset)
             // Nothing to cut. Left where it is rather than stepped over, so the
@@ -508,8 +548,13 @@ private fun ContentDrawScope.riseWith(
                 )
             } else {
                 // Only what is off the floor gets room above the row to be off
-                // it in; see [top].
-                sliceRisen(from, top - peak, to, bottom, -lift * peak)
+                // it in, plus slight scale around the word center; see [top].
+                val wordScale = 1f + ACTIVE_WORD_SCALE_BOOST * emphasis
+                val overhang = (to - from) * (wordScale - 1f) / 2f
+                sliceRisen(
+                    from - overhang, top - peak * GROW_HEADROOM, to + overhang, bottom,
+                    -lift * peak, wordScale, (from + to) / 2f, (top + bottom) / 2f,
+                )
             }
             at = end
             edge = to
@@ -629,17 +674,26 @@ private fun TextLayoutResult.xOn(offset: Int, visualLine: Int, inset: Float): Fl
     }
 }
 
-/** One piece of a line, clipped to its own width and drawn at its own height. */
+/** One piece of a line, clipped to its own width and drawn at its own height and subtle scale. */
 private fun ContentDrawScope.sliceRisen(
     from: Float,
     top: Float,
     to: Float,
     bottom: Float,
     dy: Float,
+    wordScale: Float = 1f,
+    pivotX: Float = (from + to) / 2f,
+    pivotY: Float = (top + bottom) / 2f,
 ) {
     if (to <= from) return
     clipShiftedDown(left = from, top = top, right = to, bottom = bottom, dy = dy) {
-        this@sliceRisen.drawContent()
+        if (wordScale > 1.001f) {
+            scale(wordScale, wordScale, Offset(pivotX, pivotY)) {
+                this@sliceRisen.drawContent()
+            }
+        } else {
+            this@sliceRisen.drawContent()
+        }
     }
 }
 

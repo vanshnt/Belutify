@@ -32,4 +32,6 @@
     <string name="context_menu_move_to_music" tools:ignore="MissingTranslation">Move to Music</string>
     <string name="toast_moved_to_music" tools:ignore="MissingTranslation">Moved to Music/Belutify</string>
     <string name="toast_move_to_music_failed" tools:ignore="MissingTranslation">Could not move to Music folder</string>
+    <string name="settings_lyrics_art_backdrop_title" tools:ignore="MissingTranslation">Dynamic artwork background</string>
+    <string name="settings_lyrics_art_backdrop_detail" tools:ignore="MissingTranslation">Flowing liquid background derived from the current artwork behind lyrics</string>
 </resources>

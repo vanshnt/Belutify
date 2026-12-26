@@ -198,14 +198,20 @@ private fun activeIndexFor(lyrics: Lyrics, positionMs: Long): Int {
 }
 
 /**
- * How many characters of a word-timed line are lit at [p] (ms): each word lights up whole the
- * moment it is sung (asked for instead of a fill sliding through the words).
+ * How many characters of a word-timed line are lit at [p] (ms): smoothly interpolates across each
+ * word's [LyricWord.startMs]..[LyricWord.endMs] interval when present, snapping cleanly when no end time is available.
  */
-private fun sungChars(words: List<LyricWord>, starts: List<Int>, p: Long): Float {
+internal fun sungChars(words: List<LyricWord>, starts: List<Int>, p: Long): Float {
     var out = 0f
     for (i in words.indices) {
-        if (p < words[i].startMs) break
-        out = (starts[i] + words[i].text.length).toFloat()
+        val word = words[i]
+        if (p < word.startMs) break
+        val duration = word.endMs - word.startMs
+        if (duration > 0L && p < word.endMs) {
+            val fraction = ((p - word.startMs).toFloat() / duration).coerceIn(0f, 1f)
+            return starts[i] + word.text.length * fraction
+        }
+        out = (starts[i] + word.text.length).toFloat()
     }
     return out
 }
@@ -485,14 +491,26 @@ fun LyricsScreen(
     accentColor: Color,
     onClose: () -> Unit,
     reveal: (() -> Float)? = null,
+    backdropActive: Boolean = true,
 ) {
     val context = LocalContext.current
     val vm: LyricsViewModel = viewModel()
     val state = rememberLyricsState(vm, title, artist)
     val lyrics = (state as? LyricsViewModel.State.Loaded)?.lyrics
-    val palette = paletteFor(lyrics, accentColor)
-    val bg by animateColorAsState(palette.background, tween(300), label = "lyricsBg")
+    val fluidEnabled = com.music.spotui.data.preferences.LyricsArtBackdropPref.on
+    val basePalette = paletteFor(lyrics, accentColor)
+    val palette = if (fluidEnabled) {
+        LyricsPalette(
+            background = Color.Black,
+            text = Color.White.copy(alpha = 0.64f),
+            highlight = Color.White,
+        )
+    } else {
+        basePalette
+    }
+    val bg by animateColorAsState(basePalette.background, tween(300), label = "lyricsBg")
     val playing = com.music.spotui.di.Graph.currentSongState.playingState.value
+    val coverUrl = com.music.spotui.di.Graph.currentSongState.coverUri.value
     val position = rememberPosition(playing)
     KeepScreenOnForLyrics(playing && lyrics != null)
     val targetLanguage = getLyricTranslateLang(context).ifBlank { Locale.getDefault().language.ifBlank { "en" } }
@@ -518,16 +536,32 @@ fun LyricsScreen(
         if (meaning == null) com.music.spotui.data.api.GeniusMeaning.prefetch(trackId, title, artist, lang)
     }
 
-    Column(
-        modifier = Modifier
+    Box(
+        Modifier
             .fillMaxSize()
-            // The background comes in over the first instants so the card's own lines
-            // dissolve under it instead of vanishing on the first frame.
-            .drawBehind { drawRect(bg, alpha = if (reveal == null) 1f else (reveal() / 0.08f).coerceIn(0f, 1f)) }
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {})
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .drawBehind {
+                val base = if (fluidEnabled) Color.Black else bg
+                drawRect(base, alpha = if (reveal == null) 1f else (reveal() / 0.08f).coerceIn(0f, 1f))
+            }
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}),
     ) {
+        if (fluidEnabled) {
+            com.music.spotui.ui.look.FluidLyricsBackdrop(
+                active = backdropActive,
+                coverUrl = coverUrl,
+                palette = com.music.spotui.ui.look.MeshPalette(listOf(accentColor, basePalette.background)),
+                playing = playing,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    alpha = if (reveal == null) 1f else (reveal() / 0.14f).coerceIn(0f, 1f)
+                },
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
         // ── Header: close, title / artist, more ──
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -704,6 +738,7 @@ fun LyricsScreen(
                 )
             }
         }
+    }
     }
 }
 
@@ -1089,6 +1124,7 @@ fun LyricsOverlay(
                 accentColor = accentColor,
                 onClose = onClose,
                 reveal = if (window == null) null else ({ progress.value }),
+                backdropActive = visible,
             )
         }
     }
